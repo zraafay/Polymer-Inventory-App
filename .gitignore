@@ -1,0 +1,15 @@
+# Local business data — stays on your computer, never commit
+inventory.db
+inventory.db-journal
+inventory.db-wal
+inventory.db-shm
+backups/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# OS / editor files
+.DS_Store
+Thumbs.db
