@@ -285,6 +285,10 @@ only the rows and Period Total, and the header says so.
 ## Invoices, receipts and renaming
 - **Invoices & Receipts** shows a printable sales invoice, payment receipt or payment voucher.
   Use **Print / Save as PDF**, or download the HTML file and print that. Set your business name first.
+- **Delivery Order (DO):** choose it under **Document** and pick a sale. It lists grades, bags and weights
+  with signature lines, and no prices, balances or container IDs. Vehicle, driver, CNIC, address and notes are
+  typed for that printout only and are not saved. Voided sales are not listed. A later sales return does not
+  change it, since it records what was dispatched. Choose A4 or A5 in the print box.
 - Rename a polymer under Inventory & Worth, or an account under Bank Accounts. Past records show the
   new name; History / Changes records the old one.
 

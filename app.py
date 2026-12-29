@@ -3098,7 +3098,10 @@ def money(value) -> str:
 
 
 def document_html(title: str, number: str, when: str, party: str, phone: str, columns: list[str],
-                  rows: list[list[str]], totals: list[tuple[str, str]], notes: list[str]) -> str:
+                  rows: list[list[str]], totals: list[tuple[str, str]], notes: list[str], *,
+                  party_label: str = "Party", date_label: str = "Date", details: str = "",
+                  foot: list[str] | None = None, signatures: tuple = ("Received by", "Authorised signature"),
+                  css: str = "") -> str:
     """A self-contained page that prints cleanly (or saves as PDF from the print box)."""
     e = html.escape
     business = get_setting("business_name") or "Polymer Trading"
@@ -3107,8 +3110,13 @@ def document_html(title: str, number: str, when: str, party: str, phone: str, co
     body = "".join("<tr>" + "".join(f"<td>{e(str(v))}</td>" for v in row) + "</tr>" for row in rows)
     sums = "".join(f"<tr><th>{e(k)}</th><td>{e(v)}</td></tr>" for k, v in totals)
     extra = "".join(f"<p>{e(n)}</p>" for n in notes if n)
+    totals_table = f'<table class="totals">{sums}</table>' if totals else ""
+    if foot:  # a last table row, so the totals sit under their own columns
+        body += '<tr class="foot">' + "".join(f"<td>{e(v)}</td>" for v in foot) + "</tr>"
+    signs = "".join(f"<span>{e(name)}</span>" for name in signatures)
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>{e(title)} {e(number)}</title><style>
+:root{{color-scheme:light}}
 body{{font-family:Arial,Helvetica,sans-serif;color:#111;background:#fff;margin:24px;font-size:13px}}
 h1{{font-size:20px;margin:0}} h2{{font-size:16px;margin:0 0 4px}} p{{margin:4px 0;white-space:pre-line}}
 .top{{display:flex;justify-content:space-between;gap:24px;border-bottom:2px solid #111;padding-bottom:10px}}
@@ -3121,14 +3129,14 @@ thead th{{background:#eee}}
 .sign span{{border-top:1px solid #111;padding-top:4px;width:200px;text-align:center}}
 button{{padding:8px 14px;margin-bottom:14px}}
 @media print{{button{{display:none}} body{{margin:0}} tr{{break-inside:avoid}}}}
-</style></head><body>
+{css}</style></head><body>
 <button onclick="window.print()">Print / Save as PDF</button>
 <div class="top"><div><h1>{e(business)}</h1><p>{e(contact)}</p></div>
-<div><h2>{e(title)}</h2><p>No. {e(number)}<br>Date: {e(when[:16])}</p></div></div>
-<p><b>Party:</b> {e(party or "—")} {e(phone or "")}</p>
+<div><h2>{e(title)}</h2><p>No. {e(number)}<br>{e(date_label)}: {e(when[:16])}</p></div></div>
+<p><b>{e(party_label)}:</b> {e(party or "—")} {e(phone or "")}</p>{details}
 <table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>
-<table class="totals">{sums}</table>{extra}
-<div class="sign"><span>Received by</span><span>Authorised signature</span></div>
+{totals_table}{extra}
+<div class="sign">{signs}</div>
 </body></html>"""
 
 
@@ -3166,6 +3174,48 @@ def invoice_html(invoice_no: str) -> str:
     return document_html("SALES INVOICE", invoice_no, head["created_at"], head["customer"], party.get("phone"),
                          ["#", "Polymer", "Container / LP", "Bags", "Kg", "Rate / kg", "Amount (PKR)"],
                          rows, totals, notes)
+
+
+DO_CSS = """@page{margin:10mm}
+.dispatch th{width:32%;background:none;white-space:nowrap} .dispatch td{white-space:pre-wrap;height:1.3em}
+.hint{color:#777}
+th:nth-child(n+2),.foot td:nth-child(n+2){text-align:right} .dispatch th,.dispatch td{text-align:left}
+table:not(.dispatch) td:nth-child(n+2){text-align:right} .foot td{font-weight:bold;border-top:2px solid #111}
+.sign{gap:24px;break-inside:avoid} .sign span{flex:1;width:auto}
+"""
+# Typed on screen for one printout only; nothing here is saved.
+DO_FIELDS = (("vehicle", "Vehicle / Truck No."), ("driver", "Driver Name / Phone"), ("cnic", "Driver CNIC"),
+             ("address", "Delivery Address / Site"), ("remarks", "Dispatch Notes / Remarks"))
+CNIC_PLACEHOLDER = "XXXXX-XXXXXXX-X"
+
+
+def delivery_order_html(invoice_no: str, dispatch: dict | None = None) -> str:
+    """The gate pass for one sale: goods and quantities only, with no prices, balances or source lots."""
+    lines = query("SELECT * FROM sales WHERE invoice_no=? AND is_void=0 ORDER BY line_no, id", (invoice_no,))
+    require(lines, "This sale is voided or missing, so it has no delivery order.")
+    head, goods = lines[0], {}
+    for d in lines:  # one row per grade and bag size, however many lots the bags came from
+        row = goods.setdefault((d["polymer_type"], d["bag_weight_kg"]), [0.0, 0.0])
+        row[0] += d["bags_sold"]
+        row[1] += d["total_weight_kg"]
+    rows = [[name, fmt(bags), fmt(size), fmt(kg)] for (name, size), (bags, kg) in goods.items()]
+    foot = ["Total Bags / Total Net Weight (kg)", fmt(sum(b for b, _ in goods.values())), "",
+            fmt(sum(kg for _, kg in goods.values()))]
+    dispatch = dispatch or {}
+    cells = []
+    for key, label in DO_FIELDS:
+        value = html.escape((dispatch.get(key) or "").strip())
+        if not value and key == "cnic":
+            value = f'<span class="hint">{CNIC_PLACEHOLDER}</span>'
+        cells.append(f"<tr><th>{html.escape(label)}</th><td>{value}</td></tr>")
+    # The number comes from the sale's first saved line, so voiding one line does not renumber the order.
+    first = one("SELECT MIN(id) AS id FROM sales WHERE invoice_no=?", (invoice_no,))["id"]
+    return document_html("DELIVERY ORDER (DO)", f"DO-{first}", head["created_at"][:10], head["customer"], "",
+                         ["Polymer / Grade", "Bags", "Bag Weight (kg)", "Total Weight (kg)"], rows, [],
+                         [f"Sale / Invoice Ref: {invoice_no}"], party_label="Customer", date_label="Issue Date",
+                         details=f'<table class="dispatch">{"".join(cells)}</table>', foot=foot,
+                         signatures=("Prepared / Issued By", "Driver / Transporter",
+                                     "Received By (Stamp & Signature)"), css=DO_CSS)
 
 
 def receipt_html(payment_id: int) -> str:
@@ -3879,8 +3929,60 @@ def draw_dataframe(rows: list[dict], columns: list[str], loss_column: str | None
                  row_height=ROW_PX, height=(min(len(frame), 10) + 1) * ROW_PX + 3)  # 10-row cap
 
 
+# ---------- one-piece table for balances (never split into parts) ----------
+BALANCE_MARKS = ("Brought forward", "Opening balance", "Balance set")
+UNLABELLED = {"Account", "Entry", "Details", "Type", "Currency"}  # sub-lines that need no "Name:" in front
+
+
+def sub_line(column: str, value) -> str:
+    if value is None or value == "" or value == "—":
+        return ""
+    if column == "Set On" and str(value).startswith(CASH_START[:4]):
+        value = "from the start"
+    text = cell_text(column, value)
+    return text if column in UNLABELLED else f"{column}: {text}"
+
+
+def stacked_table_html(rows: list[dict], columns: list[str], stack: dict[str, str]) -> str:
+    """An HTML table in which each column named in `stack` is written under its host column, so every figure
+    fits one table. The last column (the balance) stays in view if a narrow phone has to scroll sideways."""
+    esc = html.escape
+    extra = is_extra_theme(st.session_state.get("theme", SYSTEM_THEME))
+    shown = [c for c in columns if stack.get(c) not in columns]
+    numeric = {c for c in shown if is_number_column(rows, c)}
+    head = "".join(f'<th class="{"num" if c in numeric else ""}">{esc(c)}</th>' for c in shown)
+    body = []
+    for r in rows:
+        kinds = ["child"] if r.get("_child") else ["mark"] if r.get("Entry") in BALANCE_MARKS else []
+        cells = []
+        for c in shown:
+            value, names, under = r.get(c), [], []
+            if c in numeric:
+                names.append("num")
+                if c == "Balance" and isinstance(value, (int, float)) and value < -0.004:
+                    names.append("loss")  # overdrawn
+                if extra and (found := tone(c, value)):
+                    names.append(f"pl-{found}")
+            text = cell_text(c, value)
+            if c in stack.values():
+                names.append("host")  # carries the sub-lines, so it keeps a readable width
+            if c == "Date":
+                names.append("date")
+                if value == INDENT:
+                    text = INDENT.strip()
+                elif len(text) == 16:  # date on top, time underneath
+                    text, under = text[:10], [text[11:]]
+            under += [line for other in columns if stack.get(other) == c if (line := sub_line(other, r.get(other)))]
+            subs = "".join(f"<small>{esc(line)}</small>" for line in under)
+            cells.append(f'<td class="{" ".join(names)}"><span>{esc(text)}</span>{subs}</td>')
+        body.append(f'<tr class="{" ".join(kinds)}">{"".join(cells)}</tr>')
+    return (f'<div class="fit-wrap"><table class="fit"><thead><tr>{head}</tr></thead>'
+            f'<tbody>{"".join(body)}</tbody></table></div>')
+
+
 def render_fit_table(rows: list[dict], key: str, compact: list[str] | None = None,
-                     loss_column: str | None = None, empty: str = "Nothing to show yet.") -> None:
+                     loss_column: str | None = None, empty: str = "Nothing to show yet.",
+                     stack: dict[str, str] | None = None) -> None:
     """The one table used everywhere: full width, no index, 10-row cap, Compact/Full, Table/Cards."""
     if not rows:
         st.caption(empty)
@@ -3895,7 +3997,9 @@ def render_fit_table(rows: list[dict], key: str, compact: list[str] | None = Non
         if mode == "Compact":
             columns = [c for c in compact if c in columns]
 
-    if view == "Table":
+    if view == "Table" and stack:
+        st.html(stacked_table_html(rows, columns, stack))
+    elif view == "Table":
         groups = column_groups(rows, columns)
         for number, group in enumerate(groups, start=1):
             if len(groups) > 1:
@@ -5102,13 +5206,19 @@ def page_documents() -> None:
                                key=K("business", "contact"))
         if st.button("Save details", key=K("business", "save")):
             act("business", lambda: save_business(name, contact), "Saved.")
-    kind = st.radio("Document", ["Sales invoice", "Payment receipt / voucher"], horizontal=True, key="doc_kind")
+    kind = st.radio("Document", ["Sales invoice", "Delivery Order (DO)", "Payment receipt / voucher"], horizontal=True, key="doc_kind")
     if kind == "Sales invoice":
         options = {r["invoice_no"]: f"{r['invoice_no']} · {r['created_at'][:10]} · {r['customer']} · PKR {fmt(r['t'])}"
                    for r in query("SELECT invoice_no, MIN(created_at) AS created_at, customer, SUM(total_sale) AS t "
                                   "FROM sales WHERE is_void=0 GROUP BY invoice_no ORDER BY created_at DESC")
                    if str(r["created_at"]).startswith(str(active_year()))}
         build = invoice_html
+    elif kind == "Delivery Order (DO)":
+        options = {r["invoice_no"]: f"{r['invoice_no']} · {r['created_at'][:10]} · {r['customer']} · {fmt(r['b'])} bags"
+                   for r in query("SELECT invoice_no, MIN(created_at) AS created_at, customer, SUM(bags_sold) AS b "
+                                  "FROM sales WHERE is_void=0 GROUP BY invoice_no ORDER BY created_at DESC")
+                   if str(r["created_at"]).startswith(str(active_year()))}
+        build = delivery_order_html
     else:
         options = {r["id"]: f"{'RC' if r['direction'] == 'Received' else 'PV'}-{r['id']} · {r['created_at'][:10]} · "
                             f"{r['party_name']} · PKR {fmt(r['amount'])}"
@@ -5118,9 +5228,21 @@ def page_documents() -> None:
         st.info(f"Nothing to print in {active_year()}.")
         return
     chosen = st.selectbox("Choose", list(options), format_func=options.get, key=f"doc_pick_{kind}")
-    page = build(chosen)
+    name = f"{kind.split()[0].lower()}_{chosen}.html"
+    if build is delivery_order_html:
+        st.caption("Dispatch details are printed only, not saved. Press Tab or click outside a box before printing.")
+        left, right = st.columns(2)
+        dispatch = {}
+        for key, label in DO_FIELDS:
+            where = right if key in ("address", "remarks") else left
+            box = where.text_area if key in ("address", "remarks") else where.text_input
+            dispatch[key] = box(label, key=f"do_{key}_{chosen}",
+                                placeholder=CNIC_PLACEHOLDER if key == "cnic" else None)
+        page, name = build(chosen, dispatch), f"delivery_order_{chosen}.html"
+    else:
+        page = build(chosen)
     st.download_button("Download (open it, then Print / Save as PDF)", page, mime="text/html", on_click="ignore",
-                       file_name=f"{kind.split()[0].lower()}_{chosen}.html", key="doc_download")
+                       file_name=name, key="doc_download")
     st.iframe(page, height=640)
 
 
@@ -5513,13 +5635,15 @@ def page_bank() -> None:
     kpis([("Accounts", len(accounts))] + [(f"Total balance ({k})", v) for k, v in sorted(by_currency.items())])
     render_fit_table([{"Account": a["account_name"], "Type": a["account_type"], "Currency": a["currency"],
                        f"1 Jan {active_year()}": statements[a["id"]]["opening"],
-                       "Balance": a["balance"], "Set Balance": a["opening_balance"],
+                       "Set Balance": a["opening_balance"],
                        "Set On": a["opening_balance_set_at"],
                        "Opening Date": None if a["opening_balance_date"] == CASH_START[:10] else a["opening_balance_date"],
                        "Active": bool(a["is_active"]),
-                       "Notes": a["notes"]} for a in accounts],
+                       "Notes": a["notes"], "Balance": a["balance"]} for a in accounts],
                      "accounts", compact=["Account", "Type", "Currency", f"1 Jan {active_year()}", "Balance"],
-                     empty="No accounts yet. Add one below.")
+                     empty="No accounts yet. Add one below.",
+                     stack=dict.fromkeys(["Type", "Currency", "Set Balance", "Set On", "Opening Date", "Active",
+                                          "Notes"], "Account"))
     if not read_only():
         bank_forms(accounts)
     if not accounts:
@@ -5536,7 +5660,8 @@ def page_bank() -> None:
     if view is None:
         compact.insert(1, "Account")
         st.caption("Balance is that row's own account balance after the entry.")
-    render_fit_table(newest_first(rows), "bank_ledger", compact=compact)
+    render_fit_table(newest_first(rows), "bank_ledger", compact=compact,
+                     stack=dict.fromkeys(["Account", "Details", "Method", "No."], "Entry"))
     if not read_only():
         with st.expander("Edit / Void transfers and deposits"):
             st.caption("Payments, purchases, sales, charges and expenses are changed where they were recorded.")
@@ -5764,6 +5889,35 @@ CSS = """
 .kpi span { display: block; color: var(--muted); font-size: .76rem; }
 .kpi b { font-size: 1.22rem; overflow-wrap: anywhere; }
 .stApp .loss { color: var(--loss) !important; font-weight: 700; }
+/* one-piece balance tables */
+.fit-wrap { max-height: 32rem; overflow: auto; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); margin-bottom: .5rem; }
+table.fit { width: 100%; border-collapse: separate; border-spacing: 0; font-size: .84rem; line-height: 1.3;
+  font-variant-numeric: tabular-nums; margin: 0; }
+.fit th, .fit td { padding: .3rem .5rem; border: 0; border-bottom: 1px solid var(--border); text-align: left;
+  vertical-align: top; color: var(--text); overflow-wrap: anywhere; }
+.fit th { position: sticky; top: 0; z-index: 2; background: var(--head); font-weight: 600; }
+.fit td span { font-weight: 700; }
+.fit td small { display: block; color: var(--muted); font-size: .9em; }
+.fit td.host > span { display: inline-block; min-width: 4.75rem; }
+.fit .num { text-align: right; white-space: nowrap; overflow-wrap: normal; font-family: var(--font-num, inherit); }
+.fit .date { white-space: nowrap; width: 1%; }
+.fit th:last-child, .fit td:last-child { position: sticky; right: 0; background: var(--surface);
+  border-left: 1px solid var(--border); }
+.fit th:last-child { z-index: 3; background: var(--head); }
+.fit tr.mark td { background: var(--stripe); }
+.fit tr.child td span { font-weight: 400; color: var(--muted); }
+.fit tr.child .date { padding-left: 1rem; }
+.stApp .fit td.loss span { color: var(--loss); }
+.fit td.pl-up span { color: var(--gain); }
+.fit td.pl-down span { color: var(--loss); }
+.fit td.pl-flat span { color: var(--muted); }
+.fit td.pl-up::before, .fit td.pl-down::before { content: none; }
+.fit td.pl-up span::before { content: "▲ " / ""; font-size: .7em; }
+.fit td.pl-down span::before { content: "▼ " / ""; font-size: .7em; }
+@media (max-width: 640px) {
+  table.fit { font-size: .74rem; }
+  .fit th, .fit td { padding: .25rem .25rem; } }
 """
 
 
