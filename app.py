@@ -3879,8 +3879,60 @@ def draw_dataframe(rows: list[dict], columns: list[str], loss_column: str | None
                  row_height=ROW_PX, height=(min(len(frame), 10) + 1) * ROW_PX + 3)  # 10-row cap
 
 
+# ---------- one-piece table for balances (never split into parts) ----------
+BALANCE_MARKS = ("Brought forward", "Opening balance", "Balance set")
+UNLABELLED = {"Account", "Entry", "Details", "Type", "Currency"}  # sub-lines that need no "Name:" in front
+
+
+def sub_line(column: str, value) -> str:
+    if value is None or value == "" or value == "—":
+        return ""
+    if column == "Set On" and str(value).startswith(CASH_START[:4]):
+        value = "from the start"
+    text = cell_text(column, value)
+    return text if column in UNLABELLED else f"{column}: {text}"
+
+
+def stacked_table_html(rows: list[dict], columns: list[str], stack: dict[str, str]) -> str:
+    """An HTML table in which each column named in `stack` is written under its host column, so every figure
+    fits one table. The last column (the balance) stays in view if a narrow phone has to scroll sideways."""
+    esc = html.escape
+    extra = is_extra_theme(st.session_state.get("theme", SYSTEM_THEME))
+    shown = [c for c in columns if stack.get(c) not in columns]
+    numeric = {c for c in shown if is_number_column(rows, c)}
+    head = "".join(f'<th class="{"num" if c in numeric else ""}">{esc(c)}</th>' for c in shown)
+    body = []
+    for r in rows:
+        kinds = ["child"] if r.get("_child") else ["mark"] if r.get("Entry") in BALANCE_MARKS else []
+        cells = []
+        for c in shown:
+            value, names, under = r.get(c), [], []
+            if c in numeric:
+                names.append("num")
+                if c == "Balance" and isinstance(value, (int, float)) and value < -0.004:
+                    names.append("loss")  # overdrawn
+                if extra and (found := tone(c, value)):
+                    names.append(f"pl-{found}")
+            text = cell_text(c, value)
+            if c in stack.values():
+                names.append("host")  # carries the sub-lines, so it keeps a readable width
+            if c == "Date":
+                names.append("date")
+                if value == INDENT:
+                    text = INDENT.strip()
+                elif len(text) == 16:  # date on top, time underneath
+                    text, under = text[:10], [text[11:]]
+            under += [line for other in columns if stack.get(other) == c if (line := sub_line(other, r.get(other)))]
+            subs = "".join(f"<small>{esc(line)}</small>" for line in under)
+            cells.append(f'<td class="{" ".join(names)}"><span>{esc(text)}</span>{subs}</td>')
+        body.append(f'<tr class="{" ".join(kinds)}">{"".join(cells)}</tr>')
+    return (f'<div class="fit-wrap"><table class="fit"><thead><tr>{head}</tr></thead>'
+            f'<tbody>{"".join(body)}</tbody></table></div>')
+
+
 def render_fit_table(rows: list[dict], key: str, compact: list[str] | None = None,
-                     loss_column: str | None = None, empty: str = "Nothing to show yet.") -> None:
+                     loss_column: str | None = None, empty: str = "Nothing to show yet.",
+                     stack: dict[str, str] | None = None) -> None:
     """The one table used everywhere: full width, no index, 10-row cap, Compact/Full, Table/Cards."""
     if not rows:
         st.caption(empty)
@@ -3895,7 +3947,9 @@ def render_fit_table(rows: list[dict], key: str, compact: list[str] | None = Non
         if mode == "Compact":
             columns = [c for c in compact if c in columns]
 
-    if view == "Table":
+    if view == "Table" and stack:
+        st.html(stacked_table_html(rows, columns, stack))
+    elif view == "Table":
         groups = column_groups(rows, columns)
         for number, group in enumerate(groups, start=1):
             if len(groups) > 1:
@@ -5513,13 +5567,15 @@ def page_bank() -> None:
     kpis([("Accounts", len(accounts))] + [(f"Total balance ({k})", v) for k, v in sorted(by_currency.items())])
     render_fit_table([{"Account": a["account_name"], "Type": a["account_type"], "Currency": a["currency"],
                        f"1 Jan {active_year()}": statements[a["id"]]["opening"],
-                       "Balance": a["balance"], "Set Balance": a["opening_balance"],
+                       "Set Balance": a["opening_balance"],
                        "Set On": a["opening_balance_set_at"],
                        "Opening Date": None if a["opening_balance_date"] == CASH_START[:10] else a["opening_balance_date"],
                        "Active": bool(a["is_active"]),
-                       "Notes": a["notes"]} for a in accounts],
+                       "Notes": a["notes"], "Balance": a["balance"]} for a in accounts],
                      "accounts", compact=["Account", "Type", "Currency", f"1 Jan {active_year()}", "Balance"],
-                     empty="No accounts yet. Add one below.")
+                     empty="No accounts yet. Add one below.",
+                     stack=dict.fromkeys(["Type", "Currency", "Set Balance", "Set On", "Opening Date", "Active",
+                                          "Notes"], "Account"))
     if not read_only():
         bank_forms(accounts)
     if not accounts:
@@ -5536,7 +5592,8 @@ def page_bank() -> None:
     if view is None:
         compact.insert(1, "Account")
         st.caption("Balance is that row's own account balance after the entry.")
-    render_fit_table(newest_first(rows), "bank_ledger", compact=compact)
+    render_fit_table(newest_first(rows), "bank_ledger", compact=compact,
+                     stack=dict.fromkeys(["Account", "Details", "Method", "No."], "Entry"))
     if not read_only():
         with st.expander("Edit / Void transfers and deposits"):
             st.caption("Payments, purchases, sales, charges and expenses are changed where they were recorded.")
@@ -5764,6 +5821,35 @@ CSS = """
 .kpi span { display: block; color: var(--muted); font-size: .76rem; }
 .kpi b { font-size: 1.22rem; overflow-wrap: anywhere; }
 .stApp .loss { color: var(--loss) !important; font-weight: 700; }
+/* one-piece balance tables */
+.fit-wrap { max-height: 32rem; overflow: auto; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); margin-bottom: .5rem; }
+table.fit { width: 100%; border-collapse: separate; border-spacing: 0; font-size: .84rem; line-height: 1.3;
+  font-variant-numeric: tabular-nums; margin: 0; }
+.fit th, .fit td { padding: .3rem .5rem; border: 0; border-bottom: 1px solid var(--border); text-align: left;
+  vertical-align: top; color: var(--text); overflow-wrap: anywhere; }
+.fit th { position: sticky; top: 0; z-index: 2; background: var(--head); font-weight: 600; }
+.fit td span { font-weight: 700; }
+.fit td small { display: block; color: var(--muted); font-size: .9em; }
+.fit td.host > span { display: inline-block; min-width: 4.75rem; }
+.fit .num { text-align: right; white-space: nowrap; overflow-wrap: normal; font-family: var(--font-num, inherit); }
+.fit .date { white-space: nowrap; width: 1%; }
+.fit th:last-child, .fit td:last-child { position: sticky; right: 0; background: var(--surface);
+  border-left: 1px solid var(--border); }
+.fit th:last-child { z-index: 3; background: var(--head); }
+.fit tr.mark td { background: var(--stripe); }
+.fit tr.child td span { font-weight: 400; color: var(--muted); }
+.fit tr.child .date { padding-left: 1rem; }
+.stApp .fit td.loss span { color: var(--loss); }
+.fit td.pl-up span { color: var(--gain); }
+.fit td.pl-down span { color: var(--loss); }
+.fit td.pl-flat span { color: var(--muted); }
+.fit td.pl-up::before, .fit td.pl-down::before { content: none; }
+.fit td.pl-up span::before { content: "▲ " / ""; font-size: .7em; }
+.fit td.pl-down span::before { content: "▼ " / ""; font-size: .7em; }
+@media (max-width: 640px) {
+  table.fit { font-size: .74rem; }
+  .fit th, .fit td { padding: .25rem .25rem; } }
 """
 
 
