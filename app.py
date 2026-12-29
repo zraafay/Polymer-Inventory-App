@@ -3098,7 +3098,10 @@ def money(value) -> str:
 
 
 def document_html(title: str, number: str, when: str, party: str, phone: str, columns: list[str],
-                  rows: list[list[str]], totals: list[tuple[str, str]], notes: list[str]) -> str:
+                  rows: list[list[str]], totals: list[tuple[str, str]], notes: list[str], *,
+                  party_label: str = "Party", date_label: str = "Date", details: str = "",
+                  foot: list[str] | None = None, signatures: tuple = ("Received by", "Authorised signature"),
+                  css: str = "") -> str:
     """A self-contained page that prints cleanly (or saves as PDF from the print box)."""
     e = html.escape
     business = get_setting("business_name") or "Polymer Trading"
@@ -3107,8 +3110,13 @@ def document_html(title: str, number: str, when: str, party: str, phone: str, co
     body = "".join("<tr>" + "".join(f"<td>{e(str(v))}</td>" for v in row) + "</tr>" for row in rows)
     sums = "".join(f"<tr><th>{e(k)}</th><td>{e(v)}</td></tr>" for k, v in totals)
     extra = "".join(f"<p>{e(n)}</p>" for n in notes if n)
+    totals_table = f'<table class="totals">{sums}</table>' if totals else ""
+    if foot:  # a last table row, so the totals sit under their own columns
+        body += '<tr class="foot">' + "".join(f"<td>{e(v)}</td>" for v in foot) + "</tr>"
+    signs = "".join(f"<span>{e(name)}</span>" for name in signatures)
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>{e(title)} {e(number)}</title><style>
+:root{{color-scheme:light}}
 body{{font-family:Arial,Helvetica,sans-serif;color:#111;background:#fff;margin:24px;font-size:13px}}
 h1{{font-size:20px;margin:0}} h2{{font-size:16px;margin:0 0 4px}} p{{margin:4px 0;white-space:pre-line}}
 .top{{display:flex;justify-content:space-between;gap:24px;border-bottom:2px solid #111;padding-bottom:10px}}
@@ -3121,14 +3129,14 @@ thead th{{background:#eee}}
 .sign span{{border-top:1px solid #111;padding-top:4px;width:200px;text-align:center}}
 button{{padding:8px 14px;margin-bottom:14px}}
 @media print{{button{{display:none}} body{{margin:0}} tr{{break-inside:avoid}}}}
-</style></head><body>
+{css}</style></head><body>
 <button onclick="window.print()">Print / Save as PDF</button>
 <div class="top"><div><h1>{e(business)}</h1><p>{e(contact)}</p></div>
-<div><h2>{e(title)}</h2><p>No. {e(number)}<br>Date: {e(when[:16])}</p></div></div>
-<p><b>Party:</b> {e(party or "—")} {e(phone or "")}</p>
+<div><h2>{e(title)}</h2><p>No. {e(number)}<br>{e(date_label)}: {e(when[:16])}</p></div></div>
+<p><b>{e(party_label)}:</b> {e(party or "—")} {e(phone or "")}</p>{details}
 <table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>
-<table class="totals">{sums}</table>{extra}
-<div class="sign"><span>Received by</span><span>Authorised signature</span></div>
+{totals_table}{extra}
+<div class="sign">{signs}</div>
 </body></html>"""
 
 
@@ -3166,6 +3174,48 @@ def invoice_html(invoice_no: str) -> str:
     return document_html("SALES INVOICE", invoice_no, head["created_at"], head["customer"], party.get("phone"),
                          ["#", "Polymer", "Container / LP", "Bags", "Kg", "Rate / kg", "Amount (PKR)"],
                          rows, totals, notes)
+
+
+DO_CSS = """@page{margin:10mm}
+.dispatch th{width:32%;background:none;white-space:nowrap} .dispatch td{white-space:pre-wrap;height:1.3em}
+.hint{color:#777}
+th:nth-child(n+2),.foot td:nth-child(n+2){text-align:right} .dispatch th,.dispatch td{text-align:left}
+table:not(.dispatch) td:nth-child(n+2){text-align:right} .foot td{font-weight:bold;border-top:2px solid #111}
+.sign{gap:24px;break-inside:avoid} .sign span{flex:1;width:auto}
+"""
+# Typed on screen for one printout only; nothing here is saved.
+DO_FIELDS = (("vehicle", "Vehicle / Truck No."), ("driver", "Driver Name / Phone"), ("cnic", "Driver CNIC"),
+             ("address", "Delivery Address / Site"), ("remarks", "Dispatch Notes / Remarks"))
+CNIC_PLACEHOLDER = "XXXXX-XXXXXXX-X"
+
+
+def delivery_order_html(invoice_no: str, dispatch: dict | None = None) -> str:
+    """The gate pass for one sale: goods and quantities only, with no prices, balances or source lots."""
+    lines = query("SELECT * FROM sales WHERE invoice_no=? AND is_void=0 ORDER BY line_no, id", (invoice_no,))
+    require(lines, "This sale is voided or missing, so it has no delivery order.")
+    head, goods = lines[0], {}
+    for d in lines:  # one row per grade and bag size, however many lots the bags came from
+        row = goods.setdefault((d["polymer_type"], d["bag_weight_kg"]), [0.0, 0.0])
+        row[0] += d["bags_sold"]
+        row[1] += d["total_weight_kg"]
+    rows = [[name, fmt(bags), fmt(size), fmt(kg)] for (name, size), (bags, kg) in goods.items()]
+    foot = ["Total Bags / Total Net Weight (kg)", fmt(sum(b for b, _ in goods.values())), "",
+            fmt(sum(kg for _, kg in goods.values()))]
+    dispatch = dispatch or {}
+    cells = []
+    for key, label in DO_FIELDS:
+        value = html.escape((dispatch.get(key) or "").strip())
+        if not value and key == "cnic":
+            value = f'<span class="hint">{CNIC_PLACEHOLDER}</span>'
+        cells.append(f"<tr><th>{html.escape(label)}</th><td>{value}</td></tr>")
+    # The number comes from the sale's first saved line, so voiding one line does not renumber the order.
+    first = one("SELECT MIN(id) AS id FROM sales WHERE invoice_no=?", (invoice_no,))["id"]
+    return document_html("DELIVERY ORDER (DO)", f"DO-{first}", head["created_at"][:10], head["customer"], "",
+                         ["Polymer / Grade", "Bags", "Bag Weight (kg)", "Total Weight (kg)"], rows, [],
+                         [f"Sale / Invoice Ref: {invoice_no}"], party_label="Customer", date_label="Issue Date",
+                         details=f'<table class="dispatch">{"".join(cells)}</table>', foot=foot,
+                         signatures=("Prepared / Issued By", "Driver / Transporter",
+                                     "Received By (Stamp & Signature)"), css=DO_CSS)
 
 
 def receipt_html(payment_id: int) -> str:
@@ -5156,13 +5206,19 @@ def page_documents() -> None:
                                key=K("business", "contact"))
         if st.button("Save details", key=K("business", "save")):
             act("business", lambda: save_business(name, contact), "Saved.")
-    kind = st.radio("Document", ["Sales invoice", "Payment receipt / voucher"], horizontal=True, key="doc_kind")
+    kind = st.radio("Document", ["Sales invoice", "Delivery Order (DO)", "Payment receipt / voucher"], horizontal=True, key="doc_kind")
     if kind == "Sales invoice":
         options = {r["invoice_no"]: f"{r['invoice_no']} · {r['created_at'][:10]} · {r['customer']} · PKR {fmt(r['t'])}"
                    for r in query("SELECT invoice_no, MIN(created_at) AS created_at, customer, SUM(total_sale) AS t "
                                   "FROM sales WHERE is_void=0 GROUP BY invoice_no ORDER BY created_at DESC")
                    if str(r["created_at"]).startswith(str(active_year()))}
         build = invoice_html
+    elif kind == "Delivery Order (DO)":
+        options = {r["invoice_no"]: f"{r['invoice_no']} · {r['created_at'][:10]} · {r['customer']} · {fmt(r['b'])} bags"
+                   for r in query("SELECT invoice_no, MIN(created_at) AS created_at, customer, SUM(bags_sold) AS b "
+                                  "FROM sales WHERE is_void=0 GROUP BY invoice_no ORDER BY created_at DESC")
+                   if str(r["created_at"]).startswith(str(active_year()))}
+        build = delivery_order_html
     else:
         options = {r["id"]: f"{'RC' if r['direction'] == 'Received' else 'PV'}-{r['id']} · {r['created_at'][:10]} · "
                             f"{r['party_name']} · PKR {fmt(r['amount'])}"
@@ -5172,9 +5228,21 @@ def page_documents() -> None:
         st.info(f"Nothing to print in {active_year()}.")
         return
     chosen = st.selectbox("Choose", list(options), format_func=options.get, key=f"doc_pick_{kind}")
-    page = build(chosen)
+    name = f"{kind.split()[0].lower()}_{chosen}.html"
+    if build is delivery_order_html:
+        st.caption("Dispatch details are printed only, not saved. Press Tab or click outside a box before printing.")
+        left, right = st.columns(2)
+        dispatch = {}
+        for key, label in DO_FIELDS:
+            where = right if key in ("address", "remarks") else left
+            box = where.text_area if key in ("address", "remarks") else where.text_input
+            dispatch[key] = box(label, key=f"do_{key}_{chosen}",
+                                placeholder=CNIC_PLACEHOLDER if key == "cnic" else None)
+        page, name = build(chosen, dispatch), f"delivery_order_{chosen}.html"
+    else:
+        page = build(chosen)
     st.download_button("Download (open it, then Print / Save as PDF)", page, mime="text/html", on_click="ignore",
-                       file_name=f"{kind.split()[0].lower()}_{chosen}.html", key="doc_download")
+                       file_name=name, key="doc_download")
     st.iframe(page, height=640)
 
 
