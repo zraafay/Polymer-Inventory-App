@@ -226,6 +226,10 @@ Graphite Amber, Midnight Blue as Nordic Ledger, and Paper / Sepia as Warm Newspr
 - **Overdraft warning, by date.** Creating, editing, voiding or transferring saves only after you tick to
   confirm if it would leave an account below zero (and lower than before) at the end of any day,
   including a past day, even when today's balance is positive. The warning names the first such day.
+- **Bank Charges** is a built-in expense category for bank fees, SMS alerts, transfer fees, FED and account
+  maintenance. Choose the account it was taken from; the description is optional. It lowers that account and
+  net profit, and touches no party ledger. Profit & Loss shows it as "of which Bank Charges", already
+  included in Operating Expenses.
 - Nothing is deleted. "Void" keeps the record with your reason.
 
 ### Profit & Loss
