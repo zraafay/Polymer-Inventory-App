@@ -151,6 +151,12 @@ Graphite Amber, Midnight Blue as Nordic Ledger, and Paper / Sepia as Warm Newspr
 - Every purchase line is a **lot** with its own landed cost per kg:
   (goods + its duty, freight and transport) / its kg. A sale or wastage takes bags from the lot you
   choose, at that lot's cost. A sale can draw on several lots.
+- **Opening Stock** (brought-forward stock): under **Inventory & Worth > Add Polymer / Opening Stock**, pick
+  an existing polymer or **+ New Polymer** and leave **Payment Method** on **Opening Stock**. The supplier and
+  the rate per kg are required; put any duty or freight into the rate. It adds sellable stock and nothing else:
+  no payment, no bank or cash entry, nothing on the supplier's ledger, no returns or charges. It is listed
+  under Purchase History as Opening Stock, so it also counts in the "Purchases, goods" totals. After
+  recording it, do not go back to an older `app.py`, which could turn it into a purchase you owe for.
 - Entries made before lots existed keep their weighted-average cost; editing one asks for a source.
 - Editing, voiding or back-dating replays that polymer from the start. A change that would leave
   stock below zero at any date is refused.
@@ -198,8 +204,8 @@ Graphite Amber, Midnight Blue as Nordic Ledger, and Paper / Sepia as Warm Newspr
   wallet instead if the money went straight into or out of it.
 - Party balance: + they owe you, - you owe them. Sale +, Purchase -, Payment received -,
   Payment paid +, Sales return -, Purchase return +.
-- Every purchase and sale needs a supplier or customer ("Opening Stock" is offered only under
-  **Add Polymer**). Party payments and expenses always need an account.
+- Every purchase and sale needs a supplier or customer (Opening Stock, under
+  **Add Polymer / Opening Stock**, records its supplier without touching their balance). Party payments and expenses always need an account.
 - Payment method on a purchase or sale (it covers the goods amount, not duty or freight):
   Credit / On Account leaves it on the balance; Bank Transfer and Online need a bank or wallet;
   for a Cheque, tick "cleared now".
