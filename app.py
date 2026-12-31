@@ -57,6 +57,10 @@ DIRECTIONS = ["To Receive", "To Pay"]
 BANK_METHODS = ("Bank Transfer", "Online", "Cheque")  # cannot use a Cash account
 WASTE_REASONS = ["Torn Bag", "Moisture/Damage", "Short Weight", "Spillage", "Other"]
 DEAL_METHODS = [CREDIT, *METHODS]
+# Brought-forward stock: a lot with a cost and a supplier for reference, but no money and no ledger entry.
+# Its supplier is kept in purchases.source_party_id; party_id stays empty, so no ledger can pick it up.
+OPENING = "Opening Stock"
+NEW_POLYMER = "+ New Polymer"
 DEFAULT_CATEGORIES = ["Rent", "Salaries", "Utilities", "Transport", "Office", "Miscellaneous"]
 NONE = "— none —"
 
@@ -273,7 +277,7 @@ def duplicate_check(c, before: dict) -> NeedsConfirmation | None:
                 key = r["invoice_no"] if table == "sales" else r["container_id"] or -r["id"]
                 groups.setdefault(key, []).append(r)
             what = "sale" if table == "sales" else "purchase"
-            return [((day(g[0]), g[0]["party_id"], tuple(sorted({r["polymer_id"] for r in g})),
+            return [((day(g[0]), g[0]["party_id"] or g[0].get("source_party_id"), tuple(sorted({r["polymer_id"] for r in g})),
                       cents(sum(r[column] for r in g))),
                      f"A {what} of PKR {sum(r[column] for r in g):,.2f} with the same party and polymers on "
                      f"{day(g[0])}" + (f" ({g[0]['invoice_no']})" if table == "sales" else "")) for g in groups.values()]
@@ -563,7 +567,7 @@ def log_change(c, entity: str, entity_id: int, action: str, summary: str, old: d
 def record_changes(c, before: dict) -> None:
     """One history row for every existing record this transaction edited or voided."""
     after = audit_snapshot(c)
-    names = {"party_id": ("parties", "name"), "account_id": ("bank_accounts", "account_name"),
+    names = {"party_id": ("parties", "name"), "source_party_id": ("parties", "name"), "account_id": ("bank_accounts", "account_name"),
              "polymer_id": ("polymers", "polymer_type")}
     lookup = {field: {r["id"]: r[column] for r in c.execute(f"SELECT id, {column} FROM {table}")}
               for field, (table, column) in names.items()}
@@ -597,7 +601,7 @@ def record_changes(c, before: dict) -> None:
             if voided:
                 summary = f"{head} voided: {new.get('void_reason') or ''}"
             else:
-                summary = head + ": " + "; ".join(f"{f.replace('_', ' ')} {show(f, old[f])} → {show(f, new[f])}"
+                summary = head + ": " + "; ".join(f"{'supplier' if f == 'source_party_id' else f.replace('_', ' ')} {show(f, old[f])} → {show(f, new[f])}"
                                                   for f in changed)
             log_change(c, label, key, "VOID" if voided else "EDIT", summary, old, new)
 
@@ -827,6 +831,7 @@ SCHEMA: dict[str, dict[str, str]] = {
         "freight_pkr": "REAL NOT NULL DEFAULT 0",
         "transport_pkr": "REAL NOT NULL DEFAULT 0.0",
         "container_id": "INTEGER REFERENCES containers(id)",
+        "source_party_id": "INTEGER REFERENCES parties(id)",
         "remaining_bags": "REAL",
         "effective_cost_per_kg": "REAL",
         "total_cost": "REAL",
@@ -1022,6 +1027,8 @@ def _backfill(c: sqlite3.Connection, warnings: list[str]) -> None:
                        ("payments", "party_name"), ("bank_transactions", "party_name")):
         skip = "AND reference_type IS NULL" if table == "bank_transactions" else ""
         if table != "bank_transactions":
+            if table == "purchases":
+                skip += " AND source_party_id IS NULL"
             rows = c.execute(
                 f"SELECT id, TRIM({col}) AS n FROM {table} WHERE party_id IS NULL "
                 f"AND TRIM(COALESCE({col},'')) NOT IN ('', 'Opening Stock') {skip}"
@@ -1145,7 +1152,7 @@ def group_identifiers(c) -> None:
     """Give containers, local purchases and sales their identifiers. Safe to run any number of times."""
     c.execute("UPDATE containers SET container_code=CAST(id AS TEXT) "
               "WHERE kind='container' AND TRIM(COALESCE(container_code,''))=''")
-    for r in c.execute("SELECT id FROM purchases WHERE container_id IS NULL "
+    for r in c.execute("SELECT id FROM purchases WHERE container_id IS NULL AND source_party_id IS NULL "
                        "AND (party_id IS NOT NULL OR COALESCE(supplier,'')<>'Opening Stock') ORDER BY created_at, id"
                        ).fetchall():
         adopt_local(c, r["id"])
@@ -1442,8 +1449,9 @@ def require_party(party_id, who: str) -> None:
 
 
 def is_opening_stock(row) -> bool:
-    """Opening stock entered under Add Polymer without a party (never part of a container or local purchase)."""
-    return not row["party_id"] and not row["container_id"] and row["supplier"] == "Opening Stock"
+    """Opening stock entered under Add Polymer (never part of a container or local purchase)."""
+    return (not row["party_id"] and not row["container_id"]
+            and (row["supplier"] == "Opening Stock" or bool(row["source_party_id"])))
 
 
 def settlement(c, method, account_id, party_id, opening_stock=False) -> tuple[str | None, int | None]:
@@ -1482,7 +1490,7 @@ def money_buckets(kind: str, lines: list) -> list[list]:
     buckets: dict[tuple, list] = {}
     for d in lines:
         method = d["payment_method"]
-        settled = method not in (None, CREDIT) and not (method == "Cheque" and not d["account_id"])
+        settled = method not in (None, CREDIT, OPENING) and not (method == "Cheque" and not d["account_id"])
         if settled and not d["is_void"] and d[amount] > 0:
             buckets.setdefault(money_key(d), []).append(d)
     return list(buckets.values())
@@ -1624,10 +1632,13 @@ def purchase_values(c, when, polymer_id, party_id, bags, bag_weight, currency, r
 
 
 def insert_purchase(c, when, polymer_id, party_id, bags, bag_weight, currency, rate, fx,
-                    account_id, supplier_label=None, method=None, refs=None, legacy=False) -> int:
+                    account_id, supplier_label=None, method=None, refs=None, legacy=False,
+                    source_party_id=None) -> int:
     values = purchase_values(c, when, polymer_id, party_id, bags, bag_weight, currency, rate, fx,
                              account_id, supplier_label, legacy)
-    if supplier_label != "Opening Stock" or party_id:
+    if source_party_id:
+        values.update(source_party_id=source_party_id, account_id=None, payment_method=OPENING)
+    elif supplier_label != "Opening Stock" or party_id:
         method, account_id = settlement(c, method, account_id, party_id)
         values.update(account_id=account_id, payment_method=method)
     values.update(refs or {})
@@ -1649,17 +1660,26 @@ def edit_purchase(purchase_id, when, polymer_id, party_id, bags, bag_weight, cur
                   method=None, refs=None):
     with transaction(refunds=True) as c:
         old = get_active(c, "purchases", purchase_id)
+        source = None
+        if is_opening_stock(old) and (method == OPENING or old["payment_method"] == OPENING):
+            if old["payment_method"] == OPENING:
+                require_party(party_id, "supplier")
+            source, party_id, account_id, method, refs = party_id, None, None, None, None
+            currency, fx = "PKR", 1.0
         opening = is_opening_stock(old) and not party_id
         if not opening:
             require_party(party_id, "supplier")
-        label = "Opening Stock" if opening else None
+        label = (party_name(c, source) if source else "Opening Stock") if opening else None
         if old["container_id"]:
             box = get_row(c, "containers", old["container_id"])
             currency, fx = box["currency"], box["fx_rate_to_pkr"]
         values = purchase_values(c, when, polymer_id, party_id, bags, bag_weight, currency, rate, fx,
                                  account_id, label)
         values["total_cost"] = values["base_total_cost"] + old["duty_pkr"] + old["freight_pkr"] + old["transport_pkr"]
-        if not (opening and method in (None, CREDIT) and not account_id):
+        if source:
+            values.update(source_party_id=source)
+            method = OPENING
+        elif not (opening and method in (None, CREDIT) and not account_id):
             method, account_id = settlement(c, method, account_id, party_id, opening)
         else:
             method = None
@@ -1798,7 +1818,9 @@ def save_charge(charge_id, target, when, charge_type, amount, vendor, account_id
         amount = positive(amount, "Amount")
         require(target, "Choose a container or local purchase.")
         kind, ref = target
-        get_active(c, "containers" if kind == "container" else "purchases", ref)
+        target_row = get_active(c, "containers" if kind == "container" else "purchases", ref)
+        require(kind == "container" or target_row["payment_method"] != OPENING,
+                "Opening Stock already includes its landed cost, so no charges can be added to it.")
         require(account_id, "Choose the Cash or bank account this charge was paid from.")
         account_row(c, account_id)
         values = {"created_at": when, "container_id": ref if kind == "container" else None,
@@ -2058,7 +2080,7 @@ def add_return(kind: str, when, line_id, bags, method, account_id, reason, refs=
         line = get_active(c, "sales" if selling else "purchases", line_id)
         if selling:
             require(line["purchase_id"], "This older sale has no source lot. Edit it and choose one first.")
-        require(line["party_id"], "This stock has no supplier, so it cannot be returned to one.")
+        require(line["party_id"], "This stock is not on any supplier's account (opening stock), so it cannot be returned.")
         bags = positive(bags, "Bags returned")
         require(when >= line["created_at"], "A return cannot be dated before the original entry.")
         total = line["bags_sold" if selling else "bags_bought"]
@@ -2276,25 +2298,45 @@ def void_wastage(wid, reason):
 
 
 # ---------- polymers and parties ----------
-def add_polymer(name, bag_weight, opening_bags, opening_rate, party_id, opening_at=None, account_id=None, method=None, refs=None):
+def add_polymer(name, bag_weight, opening_bags, opening_rate, party_id, opening_at=None, account_id=None, method=None,
+                refs=None, polymer_id=None):
+    """A new polymer and / or a lot of it. With `polymer_id` the lot goes to that existing polymer.
+    With method OPENING the lot is brought-forward stock: `party_id` only records where it came from."""
     with transaction() as c:
-        name = (name or "").strip()
-        require(name, "Enter the polymer type.")
-        bag_weight = positive(bag_weight, "Bag weight")
-        require(not c.execute("SELECT 1 FROM polymers WHERE polymer_type=? COLLATE NOCASE", (name,)).fetchone(),
-                f"{name} already exists.")
-        pid = insert(c, "polymers", {"created_at": now_ts(), "polymer_type": name, "bag_weight_kg": bag_weight})
+        opening = method == OPENING
         require(opening_bags is not None and opening_bags >= 0, "Opening bags cannot be negative.")
-        require(not party_id or opening_bags > 0, "Enter the bags bought from this party.")
-        if opening_bags > 0:
-            positive(opening_rate, "Opening cost per kg")
-            purchase_id = insert_purchase(
-                c, opening_at or now_ts(), pid, party_id, opening_bags, bag_weight, "PKR", opening_rate, 1.0,
-                account_id if party_id else None, supplier_label="Opening Stock",
-                method=method if party_id else None, refs=refs if party_id else None)
-            if party_id:
-                adopt_local(c, purchase_id)
-                sync_deal_money(c, "purchase", purchase_id)
+        if polymer_id:
+            pid = polymer_row(c, polymer_id)["id"]
+            bag_weight = positive(bag_weight, "Bag weight")
+            require(opening_bags > 0, "Enter the opening bags.")
+        else:
+            name = (name or "").strip()
+            require(name, "Enter the polymer type.")
+            bag_weight = positive(bag_weight, "Bag weight")
+            require(not c.execute("SELECT 1 FROM polymers WHERE polymer_type=? COLLATE NOCASE", (name,)).fetchone(),
+                    f"{name} already exists. Choose it in the Polymer list.")
+            pid = insert(c, "polymers", {"created_at": now_ts(), "polymer_type": name, "bag_weight_kg": bag_weight})
+        require(opening or not party_id or opening_bags > 0, "Enter the bags bought from this party.")
+        if opening_bags <= 0:
+            return
+        positive(opening_rate, "Rate per kg")
+        if opening:
+            require_party(party_id, "supplier")
+            purchase_id = insert_purchase(c, opening_at or now_ts(), pid, None, opening_bags, bag_weight, "PKR",
+                                          opening_rate, 1.0, None, supplier_label=party_name(c, party_id),
+                                          source_party_id=party_id)
+            row = dict(get_row(c, "purchases", purchase_id))
+            log_change(c, "purchase", purchase_id, "CREATE",
+                       f"Opening Stock added: {row['polymer_type']}, {fmt(opening_bags)} bags at PKR "
+                       f"{fmt(opening_rate)}/kg, supplier {row['supplier']}", {}, row)
+            return
+        purchase_id = insert_purchase(
+            c, opening_at or now_ts(), pid, party_id, opening_bags, bag_weight, "PKR", opening_rate, 1.0,
+            account_id if party_id else None, supplier_label="Opening Stock",
+            method=method if party_id else None, refs=refs if party_id else None)
+        if party_id:
+            adopt_local(c, purchase_id)
+            sync_deal_money(c, "purchase", purchase_id)
 
 
 def save_party(party_id, name, phone, notes, opening=None, direction=None, opening_date=None):
@@ -2320,6 +2362,7 @@ def save_party(party_id, name, phone, notes, opening=None, direction=None, openi
         for table, col in (("purchases", "supplier"), ("sales", "customer"),
                            ("payments", "party_name"), ("bank_transactions", "party_name")):
             c.execute(f"UPDATE {table} SET {col}=? WHERE party_id=?", (name, party_id))
+        c.execute("UPDATE purchases SET supplier=? WHERE source_party_id=?", (name, party_id))
 
 
 # ---------- payments ----------
@@ -4280,11 +4323,12 @@ def party_pick(label: str, form: str, current=None) -> int | None:
 # =====================================================================
 # Entry forms (used for both new entries and edits)
 # =====================================================================
-def settlement_inputs(form: str, row: dict, buying: bool) -> tuple[str, int | None, str | None]:
+def settlement_inputs(form: str, row: dict, buying: bool,
+                      chosen: str | None = None) -> tuple[str, int | None, str | None]:
     """Payment method plus its account. Returns (method, account_id, problem)."""
     current = row.get("payment_method")
-    method = st.selectbox("Payment Method", DEAL_METHODS, index=index_of(DEAL_METHODS, current),
-                          key=K(form, "method"))
+    method = chosen or st.selectbox("Payment Method", DEAL_METHODS, index=index_of(DEAL_METHODS, current),
+                                    key=K(form, "method"))
     saved = row.get("account_id") if current == method else None
     verb = "paid from" if buying else "received into"
     account_id, problem = None, None
@@ -4323,8 +4367,33 @@ def save_button(label: str, form: str, problem: str | None) -> bool:
         return False
     return True
 
+def opening_stock_form(form: str, row: dict) -> None:
+    """Edit a brought-forward lot: goods, cost and supplier only. No money is involved."""
+    when = when_input(form, row.get("created_at"))
+    a, b = st.columns(2)
+    with a:
+        polymer_id = pick("Polymer", polymer_options(), K(form, "polymer"), row.get("polymer_id"), optional=False)
+    with b:
+        party_id = party_pick("Supplier", form, row.get("source_party_id"))
+    a, b, c = st.columns(3)
+    with a:
+        bags = comma_number_input("Bags", K(form, "bags"), row.get("bags_bought"))
+    with b:
+        weight = comma_number_input("Kg per bag", K(form, f"weight_{polymer_id}"), row.get("bag_weight_kg"))
+    with c:
+        rate = comma_number_input("Rate per kg (PKR)", K(form, "rate"), row.get("foreign_rate_per_kg"))
+    st.caption("Opening Stock: no money moves and nothing is added to the supplier's ledger.")
+    problem = None if party_id else "Choose the supplier. It cannot be left blank."
+    if save_button("Save changes", form, problem):
+        act(form, lambda: edit_purchase(row["id"], when, polymer_id, party_id, bags, weight, "PKR", rate, 1.0, None,
+                                        OPENING), "Opening stock updated.")
+
+
 def purchase_form(form: str, row: dict | None = None) -> None:
     r = row or {}
+    if r and r.get("payment_method") == OPENING:
+        opening_stock_form(form, r)
+        return
     polymers = polymer_options()
     if not polymers:
         st.info("Add a polymer first, under Inventory & Worth.")
@@ -4850,7 +4919,7 @@ def charge_form(form: str, row: dict | None = None) -> None:
     options += [(("lot", d["id"]), f"Opening Stock · {d['polymer_type']} · {fmt(d['total_weight_kg'])} kg · "
                                    f"{d['created_at'][:10]}")
                 for d in query("SELECT * FROM purchases WHERE is_void=0 AND container_id IS NULL AND created_at>=? "
-                               "ORDER BY id DESC", (editable_from(),))]
+                               "AND COALESCE(payment_method,'')<>? ORDER BY id DESC", (editable_from(), OPENING))]
     if not options:
         st.info("Record a purchase first.")
         return
@@ -5037,32 +5106,50 @@ def page_inventory() -> None:
             if st.button("Rename polymer", key=K("rename_polymer", "save")):
                 act("rename_polymer", lambda: rename_polymer(pid, new), "Polymer renamed.",
                     watched=f"rename_polymer_{pid}")
-    with st.expander("Add Polymer", expanded=not polymer_options()):
-        form = "add_polymer"
-        a, b = st.columns(2)
-        name = a.text_input("Polymer type", key=K(form, "name"), placeholder="e.g. HDPE Film Grade")
-        with b:
-            weight = comma_number_input("Kg per bag", K(form, "weight"), 25.0)
-        st.markdown("**Opening stock (optional)**")
-        a, b, c = st.columns(3)
-        with a:
-            bags = comma_number_input("Opening bags", K(form, "bags"), 0.0)
-        with b:
-            rate = comma_number_input("Cost per kg (PKR)", K(form, "rate"))
-        with c:
-            party_id = pick("Bought From", [(0, "Opening Stock"), *parties_options()], K(form, "party"),
-                            0, optional=False) or None
-        with st.popover("Quick add party"):
-            quick_party_form("poly_party")
-        account_id, method, problem, refs = None, None, None, None
-        if party_id:
-            method, account_id, problem = settlement_inputs(form, {}, buying=True)
-            refs = ref_inputs(form, {})
-        st.caption("Date the stock before any sales of it.")
-        opening_at = when_input(form)
-        if save_button("Add polymer", form, problem):
-            act(form, lambda: add_polymer(name, weight, bags if bags is not None else 0.0, rate, party_id,
-                                  opening_at, account_id, method, refs), "Polymer added.")
+    with st.expander("Add Polymer / Opening Stock", expanded=not polymer_options()):
+        add_polymer_form()
+
+
+def add_polymer_form() -> None:
+    form = "add_polymer"
+    a, b = st.columns(2)
+    with a:
+        chosen = pick("Polymer", [(0, NEW_POLYMER), *polymer_options()], K(form, "polymer"), 0, optional=False)
+    existing = one("SELECT bag_weight_kg FROM polymers WHERE id=?", (chosen,)) if chosen else None
+    name = ""
+    with b:
+        weight = comma_number_input("Kg per bag", K(form, f"weight_{chosen or 0}"),
+                                    existing["bag_weight_kg"] if existing else 25.0)
+    if not existing:
+        name = st.text_input("Polymer type", key=K(form, "name"), placeholder="e.g. HDPE Film Grade")
+    st.markdown("**Opening stock**" + ("" if existing else " (optional for a new polymer)"))
+    a, b, c = st.columns(3)
+    with a:
+        bags = comma_number_input("Opening bags", K(form, "bags"), 0.0)
+    with b:
+        rate = comma_number_input("Rate per kg (PKR)", K(form, "rate"))
+    with c:
+        method = st.selectbox("Payment Method", [OPENING, *DEAL_METHODS], key=K(form, "pay"))
+    party_id = party_pick("Supplier", form)
+    account_id, problem, refs = None, None, None
+    if method == OPENING:
+        st.caption("Brought-forward stock: the supplier is recorded for reference only. No money moves and nothing "
+                   "is added to their ledger. Put any duty, freight or transport into the rate.")
+    else:
+        method, account_id, problem = settlement_inputs(form, {}, buying=True, chosen=method)
+        refs = ref_inputs(form, {})
+    st.caption("Date the stock before any sales of it.")
+    opening_at = when_input(form)
+    if existing and not bags:
+        problem = "Enter the opening bags."
+    elif bags and not rate:
+        problem = "Enter the rate per kg."
+    elif (bags or method != OPENING) and not party_id:
+        problem = "Choose the supplier. It cannot be left blank."
+    if save_button("Save opening stock" if existing else "Add polymer", form, problem):
+        act(form, lambda: add_polymer(name, weight, bags if bags is not None else 0.0, rate, party_id, opening_at,
+                                      account_id, method, refs, chosen or None),
+            "Opening stock saved." if existing else "Polymer added.")
 
 
 def return_form(kind: str) -> None:
