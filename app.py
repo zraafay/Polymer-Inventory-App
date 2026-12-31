@@ -61,7 +61,8 @@ DEAL_METHODS = [CREDIT, *METHODS]
 # Its supplier is kept in purchases.source_party_id; party_id stays empty, so no ledger can pick it up.
 OPENING = "Opening Stock"
 NEW_POLYMER = "+ New Polymer"
-DEFAULT_CATEGORIES = ["Rent", "Salaries", "Utilities", "Transport", "Office", "Miscellaneous"]
+BANK_CHARGES = "Bank Charges"  # built in: added to older databases at start-up
+DEFAULT_CATEGORIES = ["Rent", "Salaries", "Utilities", "Transport", "Office", "Miscellaneous", BANK_CHARGES]
 NONE = "— none —"
 
 # Party balance: + means they owe us, - means we owe them.
@@ -1098,6 +1099,8 @@ def _backfill(c: sqlite3.Connection, warnings: list[str]) -> None:
             c.executemany("INSERT INTO expense_categories(created_at, name) VALUES(?,?)",
                           [(stamp, n) for n in DEFAULT_CATEGORIES])
         break
+    if not c.execute("SELECT 1 FROM expense_categories WHERE name=? COLLATE NOCASE", (BANK_CHARGES,)).fetchone():
+        insert(c, "expense_categories", {"created_at": stamp, "name": BANK_CHARGES})
 
     # Payment method of older deals: taken from the account that was used, if any.
     for table in ("purchases", "sales"):
@@ -2505,6 +2508,10 @@ def add_category(name):
         insert(c, "expense_categories", {"created_at": now_ts(), "name": name})
 
 
+def is_bank_charge(category) -> bool:
+    return str(category or "").strip().lower() == BANK_CHARGES.lower()
+
+
 def parse_details(text: str) -> str:
     """'Vehicle no: LES-123' lines -> JSON string."""
     out = {}
@@ -2528,7 +2535,7 @@ def read_details(raw) -> dict:
 def save_expense(expense_id, when, title, category, amount, account_id, paid_to, method, ref, notes, details):
     with transaction() as c:
         require(method in METHODS, "Choose a payment method.")
-        title = (title or "").strip()
+        title = (title or "").strip() or (BANK_CHARGES if is_bank_charge(category) else "")
         require(title, "Enter what the expense was for.")
         amount = positive(amount, "Amount")
         account_id = check_account(c, method, account_id)
@@ -3091,7 +3098,8 @@ def summary_figures() -> list[tuple[str, float]]:
 
 # ---------- profit and loss ----------
 PL_COLUMNS = ["Sales", "Sales Returns", "Cost of Goods Sold", "Gross Profit", "Wastage Loss",
-              "Unrecovered Charges on Returns", "Operating Expenses", "Net Operating Profit"]
+              "Unrecovered Charges on Returns", "Operating Expenses", "of which Bank Charges",
+              "Net Operating Profit"]
 
 
 def profit_and_loss(start: str | None = None, end: str | None = None) -> list[dict]:
@@ -3121,6 +3129,8 @@ def profit_and_loss(start: str | None = None, end: str | None = None) -> list[di
     for r in query("SELECT * FROM expenses WHERE is_void=0"):
         if m := month(r):
             m["Operating Expenses"] += r["amount"]
+            if is_bank_charge(r["category"]):  # shown separately; already part of Operating Expenses
+                m["of which Bank Charges"] += r["amount"]
     out = []
     for key in sorted(months):
         m = months[key]
@@ -4770,9 +4780,13 @@ def expense_form(form: str, row: dict | None = None) -> None:
         categories.append(r["category"])
     when = when_input(form, r.get("created_at"))
     a, b = st.columns(2)
+    # A new expense starts on the first ordinary category, not on Bank Charges just because it sorts first.
+    start = r.get("category") or next((c for c in categories if not is_bank_charge(c)), None)
+    category = b.selectbox("Category", categories, index=index_of(categories, start), key=K(form, "category"))
+    if is_bank_charge(category):
+        bank_charge_inputs(form, r, when, category, a)
+        return
     title = a.text_input("Expense for", value=r.get("title") or "", key=K(form, "title"))
-    category = b.selectbox("Category", categories, index=index_of(categories, r.get("category")),
-                           key=K(form, "category"))
     a, b = st.columns(2)
     with a:
         amount = comma_number_input("Amount (PKR)", K(form, "amount"), r.get("amount"))
@@ -4790,6 +4804,35 @@ def expense_form(form: str, row: dict | None = None) -> None:
     if st.button("Save changes" if row else "Save expense", key=K(form, "save"), type="primary"):
         act(form, lambda: save_expense(r.get("id"), when, title, category, amount, account_id, paid_to,
                                        method, ref, notes, details), "Expense saved.")
+
+
+def bank_charge_inputs(form: str, r: dict, when: str, category: str, amount_column) -> None:
+    """A fee the bank or wallet took: amount, account and a note. No party and no payment method to choose."""
+    with amount_column:
+        amount = comma_number_input("Amount (PKR)", K(form, "amount"), r.get("amount"))
+    cash_ids = {a["id"] for a in query("SELECT id FROM bank_accounts WHERE account_type='Cash'")}
+    options = sorted(account_options(r.get("account_id")), key=lambda o: o[0] in cash_ids)  # banks first
+    banks = [i for i, _ in options if i not in cash_ids]
+    saved = r.get("account_id") or (banks[0] if len(banks) == 1 else None)
+    account_id = pick("Deducted from account", options, K(form, "charge_account"), saved, optional=False)
+    a, b = st.columns(2)
+    title = a.text_input("Description (optional)", key=K(form, "charge_note"),
+                         value="" if r.get("title") == BANK_CHARGES else r.get("title") or "",
+                         placeholder="IBFT fee, Monthly SMS alert fee, FED on transfer")
+    ref = b.text_input("Reference no. (optional)", value=r.get("reference_no") or "", key=K(form, "ref"))
+    if account_id in cash_ids:
+        method = "Cash"
+    elif account_id == r.get("account_id") and r.get("payment_method") not in (None, "Cash"):
+        method = r["payment_method"]
+    else:
+        method = "Bank Transfer"
+    details = "\n".join(f"{k}: {v}" for k, v in read_details(r.get("extra_details")).items())
+    if st.button("Save changes" if r else "Save expense", key=K(form, "save"), type="primary"):
+        if not account_id:
+            st.error("Choose the account the charge was deducted from.")
+            return
+        act(form, lambda: save_expense(r.get("id"), when, title, category, amount, account_id, "", method, ref,
+                                       r.get("notes") or "", details), "Bank charge saved.")
 
 
 def opening_inputs(form: str, party: dict) -> tuple[float, str, date]:
