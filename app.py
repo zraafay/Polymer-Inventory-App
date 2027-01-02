@@ -5418,6 +5418,82 @@ def rollover_notice() -> None:
             st.rerun()
 
 
+# ---------- Inventory page tables: every row at once, no height cap ----------
+STANDARD_BAG_KG = 25.0
+STOCK_COLUMNS = ["Polymer / Grade", "Ref / Source", "Supplier", "Date", "Remaining Bags", "Remaining Weight (kg)",
+                 "Effective Rate (PKR/kg)", "Stock Value (PKR)"]
+
+
+def full_table(rows: list[dict], columns: list[str]) -> None:
+    """One un-split, full-height table for the Inventory page; it scrolls sideways only on a narrow screen.
+    A cell given as (text, note) shows the note underneath. Other pages use render_fit_table."""
+    numeric = {c for c in columns if any(isinstance(r.get(c), (int, float)) for r in rows)}
+    head = "".join(f'<th class="{"num" if c in numeric else ""}">{html.escape(c)}</th>' for c in columns)
+    body = []
+    for r in rows:
+        cells = []
+        for c in columns:
+            value = r.get(c)
+            text, note = value if isinstance(value, tuple) else (cell_text(c, value), "")
+            if r.get("_child") and c == columns[0]:
+                text = f"{INDENT.strip()} {text}"
+            small = f"<small>{html.escape(note)}</small>" if note else ""
+            cells.append(f'<td class="{"num" if c in numeric else "keep" if c in ("Date", "Ref / Source") else ""}"><span>{html.escape(text)}</span>{small}</td>')
+        body.append(f'<tr class="{"child" if r.get("_child") else ""}">{"".join(cells)}</tr>')
+    st.html(f'<div class="fit-wrap full"><table class="fit"><thead><tr>{head}</tr></thead>'
+            f'<tbody>{"".join(body)}</tbody></table></div>')
+
+
+def stock_ref(row: dict) -> str:
+    if row["_group"] == "opening":
+        return f"{OPENING} [{row['Supplier']}]" if row["Supplier"] in ORIGIN_SUPPLIERS else OPENING
+    return f"Container {row['Source ID']}" if row["Type"] == "Container" else row["Source ID"]
+
+
+def stock_date(row: dict):
+    if row["Type"] == "Container":
+        return f"Cleared {row['Clearance Date']}", f"Bought {row['Purchase Date']}"
+    return f"{'Dated' if row['_group'] == 'opening' else 'Bought'} {row['Purchase Date']}", ""
+
+
+def stock_table_rows(rows: list[dict]) -> list[dict]:
+    """Newest first: a bold row per container / local purchase, with its polymers indented below when there
+    is more than one. Each opening-stock lot stands on its own, having its own supplier and date."""
+    groups: dict = {}
+    for i, r in enumerate(rows):
+        groups.setdefault(f"opening-{i}" if r["_group"] == "opening" else r["_group"], []).append(r)
+    out = []
+    for lines in sorted(groups.values(), key=lambda g: g[0]["Purchase Date"], reverse=True):
+        def row(members, child=False):
+            first = members[0]
+            kg = sum(m["Stock (kg)"] for m in members)
+            value = sum(m["Value (PKR)"] for m in members)
+            weights = {m["Kg/Bag"] for m in members}
+            bags = sum(m["Bags"] for m in members)
+            odd = weights != {STANDARD_BAG_KG}
+            note = " / ".join(f"{fmt(w)} kg" for w in sorted(weights)) + " bags" if odd else ""
+            rate = value / kg if kg else first["Effective Cost / kg"]
+            return {"Polymer / Grade": ", ".join(dict.fromkeys(m["Polymer"] for m in members)),
+                    "Ref / Source": ("", "") if child else stock_ref(first),
+                    "Supplier": ("", "") if child else first["Supplier"],
+                    "Date": ("", "") if child else stock_date(first),
+                    "Remaining Bags": (fmt(bags), note) if note else bags,
+                    "Remaining Weight (kg)": kg, "Effective Rate (PKR/kg)": rate, "Stock Value (PKR)": value,
+                    "_child": child}
+
+        out.append(row(lines))
+        if len(lines) > 1:
+            out += [row([r], True) for r in lines]
+    return out
+
+
+def cost_rows(rows: list[dict]) -> list[dict]:
+    return [{"Ref / Source": stock_ref(r), "Polymer / Grade": r["Polymer"], "Bags Bought": r["Bags Bought"],
+             "Base Rate (PKR/kg)": r["Cost / kg"], "Duty (PKR)": r["Duty (PKR)"],
+             "Freight (PKR)": r["Freight (PKR)"], "Transport (PKR)": r["Transport (PKR)"],
+             "Effective Rate (PKR/kg)": r["Effective Cost / kg"]} for r in reversed(rows)]
+
+
 def page_inventory() -> None:
     first, last = year_range()
     now = positions(last)
@@ -5438,15 +5514,26 @@ def page_inventory() -> None:
                                  "Partner Shared Expense Recoveries (PKR)", "Partner Profit Shares Paid (PKR)", "Net Profit, Our Share (PKR)")])
     stock = inventory_rows(last)
     st.subheader("Stock by polymer")
-    render_fit_table(polymer_totals(stock), "by_polymer", empty="No polymers yet.")
+    totals = polymer_totals(stock)
+    if totals:
+        full_table(totals, list(totals[0]))
+    else:
+        st.caption("No polymers yet.")
     if len({(r["Polymer"], r["Kg/Bag"]) for r in stock if r["Bags"] > 1e-6}) > len(
             {r["Polymer"] for r in stock if r["Bags"] > 1e-6}):
         st.caption("Some polymers are stocked in more than one bag size, so their bag totals mix sizes.")
     st.subheader("Stock by container / local purchase")
-    render_fit_table(inventory_tree(stock), "inventory",
-                     compact=["Source ID", "Type", "Polymer", "Supplier", "Purchase Date", "Clearance Date", "Bags",
-                              "Cost / kg", "Effective Cost / kg", "Value (PKR)"],
-                     empty="No polymers yet. Add your first one below.")
+    sold_out = st.toggle("Show sold-out lots", key="inv_sold_out")
+    lots = [r for r in stock if sold_out or r["Bags"] > 1e-6]
+    if lots:
+        full_table(stock_table_rows(lots), STOCK_COLUMNS)
+        with st.expander("View Cost Breakdown"):
+            st.caption("Per polymer line. Duty, Freight and Transport are the line's share of the whole purchase.")
+            full_table(cost_rows(lots), list(cost_rows(lots)[0]))
+    else:
+        st.caption("No stock to show." if stock else "No polymers yet. Add your first one below.")
+    if now["in_transit"]:
+        st.caption("Containers still in transit are not listed here. See Pending / In-Transit Containers.")
     if read_only():
         return
     if polymer_options():
@@ -6379,6 +6466,10 @@ CSS = """
 /* one-piece balance tables */
 .fit-wrap { max-height: 32rem; overflow: auto; border: 1px solid var(--border); border-radius: 8px;
   background: var(--surface); margin-bottom: .5rem; }
+.fit-wrap.full { max-height: none; }
+.fit-wrap.full th, .fit-wrap.full td { overflow-wrap: normal; }
+.fit-wrap.full th { white-space: normal; }
+.fit-wrap.full td.keep { white-space: nowrap; }
 table.fit { width: 100%; border-collapse: separate; border-spacing: 0; font-size: .84rem; line-height: 1.3;
   font-variant-numeric: tabular-nums; margin: 0; }
 .fit th, .fit td { padding: .3rem .5rem; border: 0; border-bottom: 1px solid var(--border); text-align: left;

@@ -136,6 +136,10 @@ restarts. It is one shared setting: changing it on one device changes the others
 A choice saved under an older name still opens: Muted Amethyst / Plum Slate as Royal Purple, Warm Amber as
 Graphite Amber, Midnight Blue as Nordic Ledger, and Paper / Sepia as Warm Newsprint.
 
+## The Inventory page
+Its tables show every row at once. The stock table lists lots that still have stock (turn on **Show sold-out
+lots** for the rest). Base rate, Duty, Freight and Transport are under **View Cost Breakdown**.
+
 ## Suggested order for a new business
 
 1. Parties & Credit Ledgers: add suppliers and customers.
