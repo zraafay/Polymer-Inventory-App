@@ -61,6 +61,10 @@ DEAL_METHODS = [CREDIT, *METHODS]
 # Its supplier is kept in purchases.source_party_id; party_id stays empty, so no ledger can pick it up.
 OPENING = "Opening Stock"
 NEW_POLYMER = "+ New Polymer"
+ORIGIN_SUPPLIERS = ["Local", "Import"]  # ready-made Supplier choices for Opening Stock
+# Containers wait here until cleared at the warehouse; local purchases and opening stock never do.
+PENDING = "Pending"
+CLEARED = "Cleared"
 BANK_CHARGES = "Bank Charges"  # built in: added to older databases at start-up
 DEFAULT_CATEGORIES = ["Rent", "Salaries", "Utilities", "Transport", "Office", "Miscellaneous", BANK_CHARGES]
 NONE = "— none —"
@@ -566,7 +570,7 @@ AUDITED = {"purchases": "purchase", "sales": "sale", "payments": "payment", "was
 # Values the app works out itself (or copies), so a change in them is not a user's edit.
 DERIVED = {"updated_at", "duty_pkr", "freight_pkr", "transport_pkr", "total_cost", "remaining_bags",
            "effective_cost_per_kg", "cost_per_kg_at_sale", "gross_profit", "cost_per_kg_at_wastage", "loss_pkr",
-           "bank_transaction_id", "polymer_type", "supplier", "customer", "account_name_copy", "current_bags",
+           "bank_transaction_id", "polymer_type", "supplier", "clearance_status", "cleared_date", "customer", "account_name_copy", "current_bags",
            "opening_balance_set_at", "cost_per_kg"}
 
 
@@ -860,7 +864,8 @@ SCHEMA: dict[str, dict[str, str]] = {
     "containers": {**_ID, "currency": "TEXT NOT NULL DEFAULT 'PKR'", "fx_rate_to_pkr": "REAL NOT NULL DEFAULT 1",
                    "party_id": "INTEGER REFERENCES parties(id)", "notes": "TEXT",
                    # one row per purchase group: kind "container" or "local"; code = Container ID or LP-N
-                   "kind": "TEXT NOT NULL DEFAULT 'container'", "container_code": "TEXT", **_VOID},
+                   "kind": "TEXT NOT NULL DEFAULT 'container'", "container_code": "TEXT",
+                   "clearance_status": "TEXT NOT NULL DEFAULT 'Cleared'", "cleared_date": "TEXT", **_VOID},
     "bank_transactions": {
         **_ID,
         "account_id": "INTEGER REFERENCES bank_accounts(id)",
@@ -1047,7 +1052,7 @@ def _backfill(c: sqlite3.Connection, warnings: list[str]) -> None:
         skip = "AND reference_type IS NULL" if table == "bank_transactions" else ""
         if table != "bank_transactions":
             if table == "purchases":
-                skip += " AND source_party_id IS NULL"
+                skip += f" AND source_party_id IS NULL AND COALESCE(payment_method,'')<>'{OPENING}'"
             rows = c.execute(
                 f"SELECT id, TRIM({col}) AS n FROM {table} WHERE party_id IS NULL "
                 f"AND TRIM(COALESCE({col},'')) NOT IN ('', 'Opening Stock') {skip}"
@@ -1140,6 +1145,10 @@ def _backfill(c: sqlite3.Connection, warnings: list[str]) -> None:
             f"WHERE payment_method IS NULL AND reference_type=?", (ref,))
 
     group_identifiers(c)
+    # Containers from before clearance tracking count as cleared on the day they were bought.
+    c.execute("UPDATE containers SET cleared_date=COALESCE((SELECT MAX(substr(p.created_at,1,10)) FROM purchases p "
+              "WHERE p.container_id=containers.id AND p.is_void=0), substr(created_at,1,10)) "
+              "WHERE kind='container' AND clearance_status=? AND cleared_date IS NULL", (CLEARED,))
     combine_money(c, warnings)
 
     # Recalculate any sales that were never costed.
@@ -1174,6 +1183,7 @@ def group_identifiers(c) -> None:
     c.execute("UPDATE containers SET container_code=CAST(id AS TEXT) "
               "WHERE kind='container' AND TRIM(COALESCE(container_code,''))=''")
     for r in c.execute("SELECT id FROM purchases WHERE container_id IS NULL AND source_party_id IS NULL "
+                       f"AND COALESCE(payment_method,'')<>'{OPENING}' "
                        "AND (party_id IS NOT NULL OR COALESCE(supplier,'')<>'Opening Stock') ORDER BY created_at, id"
                        ).fetchall():
         adopt_local(c, r["id"])
@@ -1218,7 +1228,8 @@ def source_name(code, kind) -> str:
     return f"{'Local Purchase' if kind == 'local' else 'Container'}: {code}"
 
 
-LOT_SQL = ("SELECT p.*, b.container_code AS code, b.kind AS kind FROM purchases p "
+LOT_SQL = ("SELECT p.*, b.container_code AS code, b.kind AS kind, b.clearance_status AS clearance_status, "
+           "b.cleared_date AS cleared_date FROM purchases p "
            "LEFT JOIN containers b ON b.id=p.container_id")
 
 
@@ -1323,6 +1334,15 @@ def void_row(c, table: str, row_id: int, reason: str) -> None:
     update(c, table, row_id, {"is_void": 1, "void_reason": reason.strip()})
 
 
+def arrival(lot) -> str | None:
+    """When a purchase line becomes sellable stock; None while its container is still in transit.
+    A clearance on the purchase day keeps the purchase time, so same-day ordering does not change."""
+    if lot["clearance_status"] == PENDING:
+        return None
+    day = lot["cleared_date"]
+    return f"{day} 00:00:00" if day and day > lot["created_at"][:10] else lot["created_at"]
+
+
 def recompute_polymer_stock(c, polymer_id: int, until: str | None = None) -> dict[int, float]:
     """Replay oldest-first. Sales/wastage with a lot use that lot's cost and bags; older entries without
     one keep the weighted-average cost and draw down the oldest lots not claimed by a lot entry.
@@ -1331,11 +1351,17 @@ def recompute_polymer_stock(c, polymer_id: int, until: str | None = None) -> dic
     Returns the kg left in each lot."""
     polymer = polymer_row(c, polymer_id)
     lots, events, reserved, left = {}, [], {}, {}
-    for r in c.execute("SELECT * FROM purchases WHERE polymer_id=? AND is_void=0", (polymer_id,)):
-        if until and r["created_at"][:10] > until:
+    for r in c.execute(LOT_SQL + " WHERE p.polymer_id=? AND p.is_void=0", (polymer_id,)).fetchall():
+        arrived = arrival(r)
+        if arrived is None:  # in transit: no sellable bags, only its landed cost
+            if not until:
+                c.execute("UPDATE purchases SET remaining_bags=0, effective_cost_per_kg=? WHERE id=?",
+                          (r["total_cost"] / r["total_weight_kg"], r["id"]))
+            continue
+        if until and arrived[:10] > until:
             continue
         lots[r["id"]] = r
-        events.append((r["created_at"], 0, r["id"], r))
+        events.append((arrived, 0, r["id"], r))
     for kind, source, col in ((1, "sales", "total_weight_kg"), (2, "wastages", "weight_kg_wasted"),
                               (3, "returns WHERE kind='sale' AND", "weight_kg"),
                               (4, "returns WHERE kind='purchase' AND", "weight_kg")):
@@ -1486,7 +1512,8 @@ def require_party(party_id, who: str) -> None:
 def is_opening_stock(row) -> bool:
     """Opening stock entered under Add Polymer (never part of a container or local purchase)."""
     return (not row["party_id"] and not row["container_id"]
-            and (row["supplier"] == "Opening Stock" or bool(row["source_party_id"])))
+            and (row["supplier"] == "Opening Stock" or bool(row["source_party_id"])
+                 or row["payment_method"] == OPENING))
 
 
 def settlement(c, method, account_id, party_id, opening_stock=False) -> tuple[str | None, int | None]:
@@ -1671,7 +1698,7 @@ def insert_purchase(c, when, polymer_id, party_id, bags, bag_weight, currency, r
                     source_party_id=None) -> int:
     values = purchase_values(c, when, polymer_id, party_id, bags, bag_weight, currency, rate, fx,
                              account_id, supplier_label, legacy)
-    if source_party_id:
+    if source_party_id or method == OPENING:
         values.update(source_party_id=source_party_id, account_id=None, payment_method=OPENING)
     elif supplier_label != "Opening Stock" or party_id:
         method, account_id = settlement(c, method, account_id, party_id)
@@ -1704,7 +1731,8 @@ def edit_purchase(purchase_id, when, polymer_id, party_id, bags, bag_weight, cur
         opening = is_opening_stock(old) and not party_id
         if not opening:
             require_party(party_id, "supplier")
-        label = (party_name(c, source) if source else "Opening Stock") if opening else None
+        origin = source if source in ORIGIN_SUPPLIERS else None
+        label = (origin or (party_name(c, source) if source else "Opening Stock")) if opening else None
         if old["container_id"]:
             box = get_row(c, "containers", old["container_id"])
             currency, fx = box["currency"], box["fx_rate_to_pkr"]
@@ -1712,7 +1740,7 @@ def edit_purchase(purchase_id, when, polymer_id, party_id, bags, bag_weight, cur
                                  account_id, label)
         values["total_cost"] = values["base_total_cost"] + old["duty_pkr"] + old["freight_pkr"] + old["transport_pkr"]
         if source:
-            values.update(source_party_id=source)
+            values.update(source_party_id=None if origin else source)
             method = OPENING
         elif not (opening and method in (None, CREDIT) and not account_id):
             method, account_id = settlement(c, method, account_id, party_id, opening)
@@ -1725,6 +1753,14 @@ def edit_purchase(purchase_id, when, polymer_id, party_id, bags, bag_weight, cur
                     "Money has been received back on this purchase, so it cannot be changed to unpaid. "
                     "Void the return first. Nothing was changed.")
         update(c, "purchases", purchase_id, values)
+        # The history skips the supplier name, which for Local / Import is the only thing that changes.
+        if source and not old["source_party_id"] and (origin or old["supplier"] in ORIGIN_SUPPLIERS) \
+                and old["supplier"] != values["supplier"]:
+            log_change(c, "purchase", purchase_id, "EDIT",
+                       f"Purchase #{purchase_id}: supplier {old['supplier']} → {values['supplier']}", dict(old),
+                       dict(get_row(c, "purchases", purchase_id)))
+        if old["container_id"]:
+            move_clearance(c, old["container_id"], old["created_at"][:10], str(when)[:10])
         box_id = old["container_id"] or (adopt_local(c, purchase_id) if party_id else None)
         others = share_changes(c, "purchase", old, purchase_id) if old["container_id"] else set()
         sync_deal_money(c, "purchase", purchase_id)
@@ -1776,11 +1812,51 @@ def add_container(when, party_id, currency, fx, lines, account_id, method, refs,
         code = next_number(c, "containers", "container_code", "LP-") if local else check_container_code(c, code)
         box = insert(c, "containers", {"created_at": when, "currency": currency, "fx_rate_to_pkr": fx,
                                        "party_id": party_id, "kind": "local" if local else "container",
-                                       "container_code": code})
+                                       "container_code": code, "clearance_status": CLEARED if local else PENDING})
         for polymer_id, bags, weight, rate in lines:
             insert_purchase(c, when, polymer_id, party_id, bags, weight, currency, rate, fx, account_id,
                             method=method, refs={**(refs or {}), "container_id": box})
+        if not local:
+            log_change(c, "container", box, "CREATE", f"Container {code} entered, in transit until cleared", {},
+                       dict(get_row(c, "containers", box)))
         return code
+
+
+def clear_container(box_id, cleared_on):
+    """Receive a whole in-transit container into stock. No money or ledger entry is touched."""
+    with transaction() as c:
+        box = get_active(c, "containers", box_id)
+        require(box["kind"] == "container" and box["clearance_status"] == PENDING,
+                "Only a container that is still in transit can be cleared.")
+        require(cleared_on, "Enter the Clearance Date.")
+        day = date.fromisoformat(str(cleared_on)[:10]).isoformat()
+        lines = c.execute("SELECT * FROM purchases WHERE container_id=? AND is_void=0", (box_id,)).fetchall()
+        require(lines, "This container has no active lines.")
+        bought = max(p["created_at"][:10] for p in lines)
+        require(day >= bought, f"The Clearance Date cannot be before the Purchase Date ({bought}).")
+        require(day <= today().isoformat(), "The Clearance Date cannot be in the future.")
+        if day < editable_from():
+            raise _locked("A container cannot be cleared there:")
+        values = {"clearance_status": CLEARED, "cleared_date": day}
+        update(c, "containers", box_id, values)
+        for pid in {p["polymer_id"] for p in lines}:
+            recompute_polymer_stock(c, pid)
+        log_change(c, "container", box_id, "CLEAR",
+                   f"Container {box['container_code']} cleared to warehouse on {day}", dict(box),
+                   dict(get_row(c, "containers", box_id)))
+        return box["container_code"]
+
+
+def move_clearance(c, box_id, old_day: str, new_day: str) -> None:
+    """Keep the Clearance Date valid when a cleared container's Purchase Date is edited."""
+    box = get_row(c, "containers", box_id)
+    if box["kind"] != "container" or box["clearance_status"] != CLEARED or old_day == new_day:
+        return
+    if box["cleared_date"] == old_day:  # bought and cleared the same day (including migrated ones)
+        update(c, "containers", box_id, {"cleared_date": new_day})
+    else:
+        require(new_day <= box["cleared_date"], f"The Purchase Date cannot be after the Clearance Date "
+                                                f"({box['cleared_date']}). Nothing was changed.")
 
 
 def change_container(box_id, currency=None, fx=None, void_reason=None, code=None):
@@ -2357,9 +2433,11 @@ def add_polymer(name, bag_weight, opening_bags, opening_rate, party_id, opening_
         positive(opening_rate, "Rate per kg")
         if opening:
             require_party(party_id, "supplier")
+            origin = party_id if party_id in ORIGIN_SUPPLIERS else None
             purchase_id = insert_purchase(c, opening_at or now_ts(), pid, None, opening_bags, bag_weight, "PKR",
-                                          opening_rate, 1.0, None, supplier_label=party_name(c, party_id),
-                                          source_party_id=party_id)
+                                          opening_rate, 1.0, None,
+                                          supplier_label=origin or party_name(c, party_id), method=OPENING,
+                                          source_party_id=None if origin else party_id)
             row = dict(get_row(c, "purchases", purchase_id))
             log_change(c, "purchase", purchase_id, "CREATE",
                        f"Opening Stock added: {row['polymer_type']}, {fmt(opening_bags)} bags at PKR "
@@ -3029,8 +3107,9 @@ def positions(day: str) -> dict:
     cash = sum(on_day(line, day) for line in current_timelines().values() if line["currency"] == "PKR")
     out = {"lots": len(live), "bags": sum(r["Bags"] for r in live), "stock": sum(r["Value (PKR)"] for r in live),
            "receivable": sum(b for b in balances_ if b > 0), "payable": -sum(b for b in balances_ if b < 0),
-           "cash": cash, "later_charges": charges_booked_later(day)}
-    out["net_worth"] = out["stock"] + out["receivable"] - out["payable"] + out["cash"] - out["later_charges"]
+           "cash": cash, "later_charges": charges_booked_later(day),
+           "in_transit": sum(p["total_cost"] for p in in_transit_lines(day))}
+    out["net_worth"] = out["stock"] + out["in_transit"] + out["receivable"] - out["payable"] + out["cash"] - out["later_charges"]
     return out
 
 
@@ -3095,7 +3174,8 @@ def inventory_rows(as_of: str | None = None) -> list[dict]:
     out = []
     left = lot_kg_at(as_of) if as_of else None
     for p in query(LOT_SQL + " WHERE p.is_void=0 ORDER BY p.created_at, p.id"):
-        if as_of and p["created_at"][:10] > as_of:
+        arrived = arrival(p)
+        if arrived is None or (as_of and arrived[:10] > as_of):
             continue
         if as_of:
             kg_left = left.get(p["id"], 0.0)
@@ -3107,7 +3187,10 @@ def inventory_rows(as_of: str | None = None) -> list[dict]:
                     "Supplier": p["supplier"], "Bags": bags, "Kg/Bag": p["bag_weight_kg"],
                     "Cost / kg": p["buy_price_per_kg"], "Effective Cost / kg": p["effective_cost_per_kg"],
                     "Value (PKR)": kg * (p["effective_cost_per_kg"] or 0),
-                    "Type": {"container": "Container", "local": "Local Purchase"}.get(p["kind"], "Opening Stock"),
+                    "Type": {"container": "Container", "local": "Local Purchase"}.get(
+                        p["kind"], OPENING),
+                    "Purchase Date": p["created_at"][:10],
+                    "Clearance Date": p["cleared_date"] if p["kind"] == "container" else None,
                     "Bags Bought": p["bags_bought"], "Stock (kg)": kg, "Duty (PKR)": p["duty_pkr"],
                     "Freight (PKR)": p["freight_pkr"], "Transport (PKR)": p["transport_pkr"],
                     "_ids": source_ids(p), "_group": p["container_id"] or "opening",
@@ -3140,6 +3223,52 @@ def inventory_tree(rows: list[dict]) -> list[dict]:
     return out
 
 
+def in_transit_lines(day: str | None = None) -> list[dict]:
+    """Container lines bought but not yet in stock (as of the end of `day`), oldest first."""
+    out = []
+    for p in query(LOT_SQL + " WHERE p.is_void=0 AND b.kind='container' ORDER BY p.created_at, p.id"):
+        arrived = arrival(p)
+        if day is None and arrived is None:
+            out.append(p)
+        elif day and p["created_at"][:10] <= day and (arrived is None or arrived[:10] > day):
+            out.append(p)
+    return out
+
+
+def pending_rows(lines: list[dict], day: str | None = None) -> list[dict]:
+    """A parent row per in-transit container with its polymer lines indented below, oldest first."""
+    groups: dict = {}
+    for p in lines:
+        groups.setdefault(p["container_id"], []).append(p)
+    billed = {r["container_id"]: r["types"] for r in query(
+        "SELECT container_id, GROUP_CONCAT(DISTINCT charge_type) AS types FROM import_charges "
+        "WHERE is_void=0 AND container_id IS NOT NULL GROUP BY container_id")}
+    out = []
+    for box_id, items in groups.items():
+        def row(members, head):
+            p = members[0]
+            total = lambda col: sum(m[col] for m in members)
+            have = (billed.get(box_id) or "").split(",")
+            status = "In Transit"
+            if day and p["cleared_date"]:
+                status = f"In Transit on {day} (cleared {p['cleared_date']})"
+            return {"Purchase Date": p["created_at"][:10] if head else None,
+                    "Container ID": p["code"] if head else INDENT.strip(),
+                    "Supplier": p["supplier"] if head else None,
+                    "Polymer": ", ".join(dict.fromkeys(m["polymer_type"] for m in members)),
+                    "Bags": total("bags_bought"), "Weight (kg)": total("total_weight_kg"),
+                    "Goods (PKR)": total("base_total_cost"), "Duty (PKR)": total("duty_pkr"),
+                    "Freight (PKR)": total("freight_pkr"), "Transport (PKR)": total("transport_pkr"),
+                    "Landed Value (PKR)": total("total_cost"),
+                    "Charges": ", ".join(f"{t}: {'recorded' if t in have else 'none'}" for t in CHARGE_TYPES)
+                    if head else None,
+                    "Status": status if head else None, "_child": not head, "_bold": head}
+
+        out.append(row(items, True))
+        out += [row([p], False) for p in items]
+    return out
+
+
 def polymer_totals(rows: list[dict]) -> list[dict]:
     """Remaining stock of each polymer across every lot."""
     totals = {p["polymer_type"]: {"Polymer": p["polymer_type"], "Total Bags": 0.0, "Active Lots": 0,
@@ -3158,6 +3287,7 @@ def summary_figures() -> list[tuple[str, float]]:
     inv = inventory_rows()
     parties = party_summary()
     stock = sum(r["Value (PKR)"] for r in inv)
+    transit = sum(p["total_cost"] for p in in_transit_lines())
     receivable = sum(p["Balance"] for p in parties if p["Balance"] > 0)
     payable = -sum(p["Balance"] for p in parties if p["Balance"] < 0)
     cash = sum(a["balance"] for a in accounts_with_balances() if a["currency"] == "PKR")
@@ -3170,7 +3300,8 @@ def summary_figures() -> list[tuple[str, float]]:
                                        "AND charge_type=?", (t,))["s"]) for t in CHARGE_TYPES],
             ("Combined Charges (PKR)", one("SELECT COALESCE(SUM(amount_pkr),0) s FROM import_charges WHERE is_void=0")["s"]),
             ("To receive (PKR)", receivable), ("To pay (PKR)", payable),
-            ("Cash & bank (PKR)", cash), ("Net worth estimate (PKR)", stock + receivable - payable + cash),
+            ("Cash & bank (PKR)", cash), ("Goods in transit (PKR)", transit),
+            ("Net worth estimate (PKR)", stock + transit + receivable - payable + cash),
             ("Total sales (PKR)", sales["s"] - back["s"]), ("Gross profit (PKR)", sales["p"] - back["p"]),
             ("Total expenses (PKR)", spent),
             *[(f"NOT in net worth: {a['name']} ({a['currency']})", a["balance"]) for a in foreign_accounts()],
@@ -3474,6 +3605,10 @@ def excel_bytes(sheets: dict, headers: dict | None = None, more=None) -> bytes:
             ws.freeze_panes = f"A{skip + 2}"
             if block_:
                 write_header(ws, block_)
+            for i, r in enumerate(rows):
+                if r.get("_bold"):
+                    for cell in ws[skip + 2 + i]:
+                        cell.font = Font(bold=True)
             for cell in ws[skip + 1]:
                 cell.font = Font(bold=True)
                 cell.alignment = Alignment(wrap_text=True, vertical="top")
@@ -3565,6 +3700,7 @@ def write_summary(book, label: str, start: str, end: str, full: bool) -> None:
         add(["Balances", f"Opening (end of {day_before(start)})", f"Closing (end of {end})"], bold=True)
         opening, closing = positions(day_before(start)), positions(end)
         for key, text in (("lots", "Active inventory lots"), ("bags", "Stock (bags)"), ("stock", "Stock value (PKR)"),
+                          ("in_transit", "Goods in transit, not in stock (PKR)"),
                           ("receivable", "To Receive (PKR)"), ("payable", "To Pay (PKR)"),
                           ("cash", "Cash & bank (PKR)"), ("later_charges", "Charges paid later on this stock (PKR)"),
                           ("net_worth", "Net worth estimate (PKR)")):
@@ -3867,6 +4003,8 @@ def report_workbook(start: str, end: str, label: str, only: str | None = None, k
             else:
                 rows = [r for r in rows if r.get(column) in wanted]
         sheets[name] = rows
+        if name == "Inventory" and not only:
+            sheets["Pending_Containers"] = pending_rows(in_transit_lines(end), end)
         if only:
             headers[name] = header_block(name, rows, start, end, label, keep or {})
     return excel_bytes(sheets, headers,
@@ -4402,6 +4540,16 @@ def parties_options():
     return [(p["id"], p["name"]) for p in query("SELECT id, name FROM parties ORDER BY name COLLATE NOCASE")]
 
 
+def opening_supplier_pick(form: str, current=None):
+    """Opening Stock's Supplier box: Local or Import (plain labels, never parties) or a named supplier."""
+    options = [(n, n) for n in ORIGIN_SUPPLIERS]
+    options += [(i, n) for i, n in parties_options() if n.title() not in ORIGIN_SUPPLIERS]
+    chosen = pick("Supplier", options, K(form, "party"), current, optional=False)
+    with st.popover("Quick add supplier"):
+        quick_party_form(f"{form}_newparty")
+    return chosen
+
+
 def polymer_options():
     return [(p["id"], p["polymer_type"]) for p in
             query("SELECT id, polymer_type FROM polymers ORDER BY polymer_type COLLATE NOCASE")]
@@ -4498,7 +4646,7 @@ def opening_stock_form(form: str, row: dict) -> None:
     with a:
         polymer_id = pick("Polymer", polymer_options(), K(form, "polymer"), row.get("polymer_id"), optional=False)
     with b:
-        party_id = party_pick("Supplier", form, row.get("source_party_id"))
+        party_id = opening_supplier_pick(form, row.get("source_party_id") or row.get("supplier"))
     a, b, c = st.columns(3)
     with a:
         bags = comma_number_input("Bags", K(form, "bags"), row.get("bags_bought"))
@@ -5275,10 +5423,11 @@ def page_inventory() -> None:
     now = positions(last)
     closed = active_year() < today().year
     st.markdown(f"**Position {'at 31 December ' + str(active_year()) if closed else 'now'}**")
-    kpis([("Stock value (PKR)", now["stock"]), ("To receive (PKR)", now["receivable"]),
+    kpis([("Stock value (PKR)", now["stock"]),
+          *([("Goods in transit (PKR)", now["in_transit"])] if now["in_transit"] else []), ("To receive (PKR)", now["receivable"]),
           ("To pay (PKR)", now["payable"]), ("Cash & bank (PKR)", now["cash"]),
           ("Net worth estimate (PKR)", now["net_worth"])])
-    st.caption("Net worth estimate = stock at landed cost + to receive − to pay + PKR cash and bank"
+    st.caption("Net worth estimate = stock at landed cost + goods in transit + to receive − to pay + PKR cash and bank"
                + (f" − PKR {fmt(now['later_charges'])} of charges paid later on that stock." if now["later_charges"]
                   else "."))
     done = activity(first, last)
@@ -5295,8 +5444,8 @@ def page_inventory() -> None:
         st.caption("Some polymers are stocked in more than one bag size, so their bag totals mix sizes.")
     st.subheader("Stock by container / local purchase")
     render_fit_table(inventory_tree(stock), "inventory",
-                     compact=["Source ID", "Polymer", "Supplier", "Bags", "Cost / kg", "Effective Cost / kg",
-                              "Value (PKR)"],
+                     compact=["Source ID", "Type", "Polymer", "Supplier", "Purchase Date", "Clearance Date", "Bags",
+                              "Cost / kg", "Effective Cost / kg", "Value (PKR)"],
                      empty="No polymers yet. Add your first one below.")
     if read_only():
         return
@@ -5333,7 +5482,7 @@ def add_polymer_form() -> None:
         rate = comma_number_input("Rate per kg (PKR)", K(form, "rate"))
     with c:
         method = st.selectbox("Payment Method", [OPENING, *DEAL_METHODS], key=K(form, "pay"))
-    party_id = party_pick("Supplier", form)
+    party_id = opening_supplier_pick(form) if method == OPENING else party_pick("Supplier", form)
     account_id, problem, refs = None, None, None
     if method == OPENING:
         st.caption("Brought-forward stock: the supplier is recorded for reference only. No money moves and nothing "
@@ -5717,7 +5866,7 @@ def page_purchases() -> None:
              "Freight (PKR)": d["freight_pkr"], "Transport (PKR)": d["transport_pkr"], "Total (PKR)": d["total_cost"],
              "Payment Method": d["payment_method"], "Cheque No.": d["cheque_no"],
              "Reference No.": d["reference_no"],
-             "Status": "VOID" if d["is_void"] else "Active", "Void Reason": d["void_reason"]} for d in data]
+             "Status": "VOID" if d["is_void"] else "In Transit" if d["clearance_status"] == PENDING else "Active", "Void Reason": d["void_reason"]} for d in data]
     shown = grouped([d["container_id"] or f"lot{d['id']}" for d in data], rows,
                     ["Bags", "Kg", "Goods (PKR)", "Duty (PKR)", "Freight (PKR)", "Transport (PKR)", "Total (PKR)"],
                     "Polymer", data)
@@ -5734,19 +5883,60 @@ def page_purchases() -> None:
         with st.expander("Change / Void a container or local purchase"):
             bid = st.selectbox("Container / Local Purchase", list(boxes), key="box_pick",
                                format_func=lambda i: source_name(boxes[i]["container_code"], boxes[i]["kind"]))
-            form = f"box_{bid}"
-            watch(form, ("containers", "id=?", (bid,)), ("purchases", "container_id=?", (bid,)))
-            code = None
-            if boxes[bid]["kind"] == "container":
-                code = st.text_input("Container ID / Number", value=boxes[bid]["container_code"], key=K(form, "code"))
-            currency = st.selectbox("Currency", CURRENCIES, index=index_of(CURRENCIES, boxes[bid]["currency"]),
-                                    key=K(form, "currency"))
-            fx = comma_number_input("PKR per 1 unit", K(form, "fx"), boxes[bid]["fx_rate_to_pkr"])
-            if st.button("Save changes", key=K(form, "save")):
-                act(form, lambda: change_container(bid, currency, fx, code=code), "Changes saved.")
-            why = st.text_input("Reason for voiding", key=K(form, "why"))
-            if st.button("Void all of it", key=K(form, "void")):
-                act(form, lambda: change_container(bid, void_reason=why), "Voided.")
+            box_panel(bid, boxes[bid])
+
+
+def box_panel(bid: int, box: dict) -> None:
+    """Change or void a whole container / local purchase."""
+    form = f"box_{bid}"
+    watch(form, ("containers", "id=?", (bid,)), ("purchases", "container_id=?", (bid,)))
+    code = None
+    if box["kind"] == "container":
+        code = st.text_input("Container ID / Number", value=box["container_code"], key=K(form, "code"))
+    currency = st.selectbox("Currency", CURRENCIES, index=index_of(CURRENCIES, box["currency"]),
+                            key=K(form, "currency"))
+    fx = comma_number_input("PKR per 1 unit", K(form, "fx"), box["fx_rate_to_pkr"])
+    if st.button("Save changes", key=K(form, "save")):
+        act(form, lambda: change_container(bid, currency, fx, code=code), "Changes saved.")
+    why = st.text_input("Reason for voiding", key=K(form, "why"))
+    if st.button("Void all of it", key=K(form, "void")):
+        act(form, lambda: change_container(bid, void_reason=why), "Voided.")
+
+
+def page_pending() -> None:
+    st.caption("Containers bought but not yet cleared at the warehouse. They are not sellable stock. Payments "
+               "and supplier balances already stand on their original dates.")
+    lines = in_transit_lines()
+    if not lines:
+        st.info("No containers are in transit.")
+        return
+    rows = pending_rows(lines)
+    render_fit_table(rows, "pending")
+    if read_only():
+        st.info(f"{active_year()} is read-only.")
+        return
+    codes = {p["container_id"]: f"Container {p['code']}" for p in lines}
+    bid = st.selectbox("Container", list(codes), format_func=codes.get, key="pending_pick")
+    mine = [p for p in lines if p["container_id"] == bid]
+    refs = (("containers", "id=?", (bid,)), ("purchases", "container_id=?", (bid,)))
+
+    st.markdown("**Clear to Warehouse** (the whole container)")
+    form = f"clear_{bid}"
+    watch(form, *refs)
+    bought = date.fromisoformat(max(p["created_at"][:10] for p in mine))
+    first = max(bought, date.fromisoformat(editable_from()))
+    day = st.date_input("Clearance Date", value=today(), min_value=first, max_value=today(), key=K(form, "day"))
+    if st.button("Clear to Warehouse", key=K(form, "go"), type="primary"):
+        act(form, lambda: clear_container(bid, day), "Container {result} cleared into stock.")
+
+    with st.expander("Edit a polymer line (date, supplier, bags, rate)"):
+        names = {p["id"]: f"#{p['id']} · {p['polymer_type']} · {fmt(p['bags_bought'])} bags" for p in mine}
+        line_id = st.selectbox("Line", list(names), format_func=names.get, key=f"pending_line_{bid}")
+        form = f"pending_edit_{line_id}"
+        watch(form, *refs)
+        purchase_form(form, one("SELECT * FROM purchases WHERE id=?", (line_id,)))
+    with st.expander("Change Container ID / currency, or void the whole container"):
+        box_panel(bid, one("SELECT * FROM containers WHERE id=?", (bid,)))
 
 
 def page_sales() -> None:
@@ -6485,6 +6675,7 @@ PAGES = {
     "Inventory & Worth": page_inventory,
     "Profit & Loss": page_profit,
     "Entries Hub": page_entries,
+    "Pending / In-Transit Containers": page_pending,
     "Purchase History": page_purchases,
     "Sales History": page_sales,
     "Duty, Freight & Transport": page_charges,

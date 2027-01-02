@@ -153,7 +153,7 @@ Graphite Amber, Midnight Blue as Nordic Ledger, and Paper / Sepia as Warm Newspr
   choose, at that lot's cost. A sale can draw on several lots.
 - **Opening Stock** (brought-forward stock): under **Inventory & Worth > Add Polymer / Opening Stock**, pick
   an existing polymer or **+ New Polymer** and leave **Payment Method** on **Opening Stock**. The supplier and
-  the rate per kg are required; put any duty or freight into the rate. It adds sellable stock and nothing else:
+  the rate per kg are required (the Supplier list offers **Local**, **Import** or a named supplier; Local and Import create no party and no ledger); put any duty or freight into the rate. It adds sellable stock and nothing else:
   no payment, no bank or cash entry, nothing on the supplier's ledger, no returns or charges. It is listed
   under Purchase History as Opening Stock, so it also counts in the "Purchases, goods" totals. After
   recording it, do not go back to an older `app.py`, which could turn it into a purchase you owe for.
@@ -171,6 +171,15 @@ Graphite Amber, Midnight Blue as Nordic Ledger, and Paper / Sepia as Warm Newspr
   count on the supplier's balance until you edit them and choose one.
 - **One line of a multi-line container or local purchase cannot be voided**, because its share of the
   charges would move onto the other lines. Void the whole container / purchase and enter it again.
+
+### Containers in transit
+A new **Container** waits under **Pending / In-Transit Containers** and is not sellable stock until you
+**Clear to Warehouse** (the whole container). The **Clearance Date** cannot be in the future or before the
+Purchase Date. Stock arrives on that date; payments and supplier balances stay on their original dates. Net
+worth counts these goods separately as **Goods in transit**. Containers entered before this change are
+treated as cleared on their purchase date. Local Purchases enter stock at once. The Full Summary Workbook
+lists uncleared containers on `Pending_Containers`, not on `Inventory`. Do not go back to an older `app.py`
+afterwards: it would count containers still in transit as stock.
 
 ### Returns
 - **Sales Return** (credit note SR-n): bags go back into the exact lot they were sold from.
