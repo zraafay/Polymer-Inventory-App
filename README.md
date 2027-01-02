@@ -153,7 +153,7 @@ Graphite Amber, Midnight Blue as Nordic Ledger, and Paper / Sepia as Warm Newspr
   choose, at that lot's cost. A sale can draw on several lots.
 - **Opening Stock** (brought-forward stock): under **Inventory & Worth > Add Polymer / Opening Stock**, pick
   an existing polymer or **+ New Polymer** and leave **Payment Method** on **Opening Stock**. The supplier and
-  the rate per kg are required, as is the supplier source (**Local** or **Import**); put any duty or freight into the rate. It adds sellable stock and nothing else:
+  the rate per kg are required (the Supplier list offers **Local**, **Import** or a named supplier; Local and Import create no party and no ledger); put any duty or freight into the rate. It adds sellable stock and nothing else:
   no payment, no bank or cash entry, nothing on the supplier's ledger, no returns or charges. It is listed
   under Purchase History as Opening Stock, so it also counts in the "Purchases, goods" totals. After
   recording it, do not go back to an older `app.py`, which could turn it into a purchase you owe for.
