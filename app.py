@@ -66,7 +66,17 @@ DEFAULT_CATEGORIES = ["Rent", "Salaries", "Utilities", "Transport", "Office", "M
 NONE = "— none —"
 
 # Party balance: + means they owe us, - means we owe them.
-PARTY_SIGN = {"Opening (To Receive)": 1, "Opening (To Pay)": -1, "Sale": 1, "Purchase": -1, "Payment Received": -1, "Payment Paid": 1,
+# Container partnerships: Party Payments with a partner_type. The payout is one entry and one cash movement;
+# partner_profit is its profit-share part and the rest of the amount is capital returned.
+PARTNER_INVEST = "Partnership Investment Received"
+PARTNER_PAYOUT = "Partnership Payout (Capital Return + Profit Share)"
+PARTNER_SHARED = "Shared Expense (Partner Share)"
+PARTNER_TYPES = {"investment": PARTNER_INVEST, "payout": PARTNER_PAYOUT, "shared_expense": PARTNER_SHARED}
+PROFIT_TAG = "[Profit Share — No Payable Change]"
+MONEY_RECEIVED = ("Payment Received", PARTNER_INVEST)
+MONEY_PAID = ("Payment Paid", PARTNER_PAYOUT, PARTNER_SHARED)
+PARTY_SIGN = {PARTNER_INVEST: -1, PARTNER_PAYOUT: 1, PARTNER_SHARED: 1,
+              "Opening (To Receive)": 1, "Opening (To Pay)": -1, "Sale": 1, "Purchase": -1, "Payment Received": -1, "Payment Paid": 1,
               "Sales Return": -1, "Purchase Return": 1}
 
 
@@ -287,7 +297,7 @@ def duplicate_check(c, before: dict) -> NeedsConfirmation | None:
                      f"An expense of PKR {r['amount']:,.2f} from the same account on {day(r)} ({r['title']})")
                     for r in live]
         if table == "payments":
-            return [((day(r), r["party_id"], r["direction"], r["account_id"], cents(r["amount"])),
+            return [((day(r), r["party_id"], r["direction"], r["account_id"], cents(r["amount"]), r["partner_type"]),
                      f"A payment {r['direction'].lower()} of PKR {r['amount']:,.2f} for this party and account on "
                      f"{day(r)}") for r in live if not r["reference_type"]]
         if table == "import_charges":
@@ -322,7 +332,7 @@ def paid_on_deal(before: dict, after: dict) -> list[str]:
     out = []
     for key, new in after["payments"].items():
         old = before["payments"].get(key)
-        if new["is_void"] or new["reference_type"] or (old and money(old) == money(new)):
+        if new["is_void"] or new["reference_type"] or new["partner_type"] or (old and money(old) == money(new)):
             continue
         party, direction, amount, day = money(new)
         kind = "sale" if direction == "Received" else "purchase"
@@ -396,7 +406,7 @@ def payout_check(c, before: dict) -> NeedsConfirmation | None:
     sales return, or money Received from a party with a recent purchase return."""
     money = lambda r: (r["party_id"], r["direction"], round(r["amount"], 2), r["created_at"][:10])
     found = []
-    for r in c.execute("SELECT * FROM payments WHERE is_void=0 AND reference_type IS NULL ORDER BY id").fetchall():
+    for r in c.execute("SELECT * FROM payments WHERE is_void=0 AND reference_type IS NULL AND partner_type IS NULL ORDER BY id").fetchall():
         old = before["payments"].get(r["id"])
         if old and money(old) == money(r):
             continue
@@ -576,6 +586,8 @@ def record_changes(c, before: dict) -> None:
     def show(field, value):
         if value in (None, ""):
             return "blank"
+        if field == "partner_type":
+            return PARTNER_TYPES.get(value, value)
         return str(lookup[field].get(value, value)) if field in lookup else cell_text(field, value)
 
     for table, entity in AUDITED.items():
@@ -602,7 +614,7 @@ def record_changes(c, before: dict) -> None:
             if voided:
                 summary = f"{head} voided: {new.get('void_reason') or ''}"
             else:
-                summary = head + ": " + "; ".join(f"{'supplier' if f == 'source_party_id' else f.replace('_', ' ')} {show(f, old[f])} → {show(f, new[f])}"
+                summary = head + ": " + "; ".join(f"{ {'source_party_id': 'supplier', 'partner_type': 'partnership type', 'partner_profit': 'profit share portion'}.get(f, f.replace('_', ' '))} {show(f, old[f])} → {show(f, new[f])}"
                                                   for f in changed)
             log_change(c, label, key, "VOID" if voided else "EDIT", summary, old, new)
 
@@ -903,6 +915,7 @@ SCHEMA: dict[str, dict[str, str]] = {
         # set when the payment was created by "paid now" / "received now" on a deal
         "reference_type": "TEXT",
         "reference_id": "INTEGER", "payment_method": "TEXT", "cheque_no": "TEXT", "reference_no": "TEXT",
+        "partner_type": "TEXT", "partner_profit": "REAL",
         **_VOID,
     },
     "expenses": {
@@ -1426,13 +1439,23 @@ def sync_bank_txn(c, ref_type: str, ref_id: int, wanted: dict | None, reason: st
     return insert(c, "bank_transactions", {**wanted, "reference_type": ref_type, "reference_id": ref_id})
 
 
+def split_text(p) -> str:
+    """How a partnership payout divides, e.g. "Capital: 500,000.00 | Profit: 75,000.00"."""
+    profit = p["partner_profit"] or 0.0
+    return f"Capital: {p['amount'] - profit:,.2f} | Profit: {profit:,.2f}"
+
+
 def payment_txn_values(p) -> dict:
     received = p["direction"] == "Received"
+    p = dict(p)  # may be a database row
+    kind, notes = p.get("partner_type"), p["notes"]
+    if kind == "payout":
+        notes = " · ".join(x for x in (split_text(p), notes) if x)
     return {
         "created_at": p["created_at"], "account_id": p["account_id"],
         "direction": "IN" if received else "OUT",
-        "category": "Party Receipt" if received else "Party Payment",
-        "amount": p["amount"], "party_id": p["party_id"], "party_name": p["party_name"], "notes": p["notes"],
+        "category": PARTNER_TYPES[kind] if kind else "Party Receipt" if received else "Party Payment",
+        "amount": p["amount"], "party_id": p["party_id"], "party_name": p["party_name"], "notes": notes,
         "payment_method": p["method"], "cheque_no": p["cheque_no"], "reference_no": p["reference_no"],
     }
 
@@ -2019,8 +2042,8 @@ def party_dues(c, kind: str, party: int, upto: str = "9999-12-31") -> dict:
     # way is money handed back, and an advance held as the opening balance counts too.
     own, back = ("Received", "Paid") if selling else ("Paid", "Received")
     unlinked = lambda direction: c.execute(
-        "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE is_void=0 AND reference_type IS NULL AND party_id=? "
-        "AND direction=? AND substr(created_at,1,10)<=?", (party, direction, upto)).fetchone()[0]
+        "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE is_void=0 AND reference_type IS NULL AND partner_type IS NULL "
+        "AND party_id=? AND direction=? AND substr(created_at,1,10)<=?", (party, direction, upto)).fetchone()[0]
     both_sides = total(f"SELECT 1 FROM {'purchases' if selling else 'sales'} WHERE party_id=? AND is_void=0 LIMIT 1")
     p = total("SELECT opening_balance, opening_balance_direction FROM parties WHERE id=?")
     sign = 1 if selling else -1
@@ -2369,17 +2392,33 @@ def save_party(party_id, name, phone, notes, opening=None, direction=None, openi
 
 
 # ---------- payments ----------
-def save_payment(payment_id, when, party_id, direction, amount, method, account_id, notes, refs=None):
+def save_payment(payment_id, when, party_id, direction, amount, method, account_id, notes, refs=None,
+                 partner_type=None, capital=None, profit=None):
     with transaction(refunds=bool(payment_id)) as c:
         require(party_id, "Choose a party.")
+        require(partner_type is None or partner_type in PARTNER_TYPES, "Choose the payment type.")
+        if partner_type:
+            direction = "Received" if partner_type == "investment" else "Paid"
         require(direction in ("Received", "Paid"), "Choose Received or Paid.")
-        amount = positive(amount, "Amount")
+        amount = positive(amount, "Total payout amount" if partner_type == "payout" else "Amount")
+        if partner_type == "payout":
+            require(capital is not None, "Enter the capital return portion (0 is fine).")
+            profit = round(amount - capital, 2) if profit is None else profit
+            require(capital >= 0 and profit >= 0, "Capital return and profit share cannot be negative, "
+                    "or more than the total payout.")
+            require(round(capital + profit - amount, 2) == 0,
+                    f"Capital return ({capital:,.2f}) + profit share ({profit:,.2f}) must equal the total payout "
+                    f"({amount:,.2f}).")
+        else:
+            profit = None
         require(method in METHODS, "Choose a payment method.")
         account_id = check_account(c, method, account_id)
         values = {"created_at": when, "party_id": party_id, "party_name": party_name(c, party_id),
                   "direction": direction, "amount": amount, "method": method,
                   "account_id": account_id, "notes": notes, "payment_method": method,
-                  "cheque_no": None, "reference_no": None, **(refs or {})}
+                  "cheque_no": None, "reference_no": None, **(refs or {}),
+                  "partner_type": partner_type, "partner_profit": profit}
+        created = not payment_id
         if payment_id:
             old = get_active(c, "payments", payment_id)
             require(not old["reference_type"], "This payment belongs to a purchase or sale. Edit that entry instead.")
@@ -2387,6 +2426,11 @@ def save_payment(payment_id, when, party_id, direction, amount, method, account_
         else:
             payment_id = insert(c, "payments", values)
         sync_bank_txn(c, "payment", payment_id, payment_txn_values(values))
+        if created and partner_type:  # partnership money is also logged when first entered
+            split = f" ({split_text(values)})" if partner_type == "payout" else ""
+            log_change(c, "payment", payment_id, "CREATE",
+                       f"Payment #{payment_id} added: {PARTNER_TYPES[partner_type]}, {values['party_name']}, "
+                       f"PKR {amount:,.2f}{split}", {}, values)
 
 
 def void_payment(payment_id, reason):
@@ -2659,13 +2703,22 @@ def party_ledgers() -> dict[int, list[dict]]:
                   if str(r["reference_type"]).endswith("_return") else {}).get(r["reference_id"])
         ref = " · ".join(x for x in (f"PAY-{r['id']}", linked, r["reference_no"] and f"Ref {r['reference_no']}",
                                      r["cheque_no"] and f"Chq {r['cheque_no']}") if x)
-        events.append((r["created_at"], 1, r["id"], r["party_id"], f"Payment {r['direction']}",
-                       r["amount"], detail, [],
-                       {"ref": ref, "text": detail, "account": accounts.get(r["account_id"])}))
+        entry, lines, profit = f"Payment {r['direction']}", [], 0.0
+        if r["partner_type"]:
+            entry = PARTNER_TYPES[r["partner_type"]]
+        if r["partner_type"] == "payout":
+            profit = r["partner_profit"] or 0.0
+            capital = r["amount"] - profit
+            shown = [(f"Capital Return: {capital:,.2f} (reduces payable)", capital, capital),
+                     (f"Profit Share: {profit:,.2f} {PROFIT_TAG}", profit, 0.0)]
+            lines = [{"Details": text, "Amount": a, "Change": change} for text, a, change in shown]
+            detail = " · ".join(x for x in (*(text for text, *_ in shown), detail) if x)
+        events.append((r["created_at"], 1, r["id"], r["party_id"], entry, r["amount"], detail, lines,
+                       {"ref": ref, "text": detail, "account": accounts.get(r["account_id"]), "profit": profit}))
     ledgers: dict[int, list[dict]] = {}
     for when, _, row_id, pid, kind, amount, detail, lines, meta in sorted(events, key=lambda e: e[:3]):
         rows = ledgers.setdefault(pid, [])
-        change = PARTY_SIGN[kind] * amount
+        change = PARTY_SIGN[kind] * (amount - meta.get("profit", 0.0))
         balance = (rows[-1]["Balance"] if rows else 0.0) + change
         if abs(balance) < 0.005:
             balance = 0.0
@@ -2673,7 +2726,11 @@ def party_ledgers() -> dict[int, list[dict]]:
                      "Amount": amount, "Change": change, "Balance": balance,
                      "Position": position(balance), "_ref": meta["ref"], "_text": meta["text"],
                      "_account": meta["account"],
-                     "_lines": [{"Details": text, "Amount": a, "Change": PARTY_SIGN[kind] * a} for a, text in lines]})
+                     "_profit": meta.get("profit", 0.0),
+                     # a payout's two parts arrive ready-made; deal lines are (amount, text)
+                     "_lines": [line if isinstance(line, dict) else
+                                {"Details": line[1], "Amount": line[0], "Change": PARTY_SIGN[kind] * line[0]}
+                                for line in lines]})
     return ledgers
 
 
@@ -2706,6 +2763,13 @@ def position(balance: float) -> str:
     return "Settled"
 
 
+def money_totals(rows: list[dict]) -> dict:
+    """Received / Paid as they move the balance, and the profit shares paid on top, which do not."""
+    return {"Received": sum(abs(r["Change"]) for r in rows if r["Entry"] in MONEY_RECEIVED),
+            "Paid": sum(abs(r["Change"]) for r in rows if r["Entry"] in MONEY_PAID),
+            "Profit Share Paid (no payable change)": sum(r.get("_profit", 0.0) for r in rows)}
+
+
 def party_summary() -> list[dict]:
     ledgers = party_ledgers()
     out = []
@@ -2717,8 +2781,7 @@ def party_summary() -> list[dict]:
                     "Opening": sum(r["Change"] for r in rows if r["Entry"].startswith("Opening")),
                     "Opening Date": p["opening_balance_date"], "Sales": total("Sale"),
                     "Purchases": total("Purchase"), "Sales Returns": total("Sales Return"),
-                    "Purchase Returns": total("Purchase Return"), "Received": total("Payment Received"),
-                    "Paid": total("Payment Paid"), "Balance": bal, "Position": position(bal),
+                    "Purchase Returns": total("Purchase Return"), **money_totals(rows), "Balance": bal, "Position": position(bal),
                     "Notes": p["notes"]})
     return out
 
@@ -2913,8 +2976,7 @@ def party_statement(start: str, end: str) -> list[dict]:
         out.append({"id": p["id"], "Party": p["name"], "Phone": p["phone"], "Opening": forward,
                     "Opening Entered": sum(r["Change"] for r in inside if r["Entry"].startswith("Opening")),
                     "Sales": total("Sale"), "Purchases": total("Purchase"), "Sales Returns": total("Sales Return"),
-                    "Purchase Returns": total("Purchase Return"), "Received": total("Payment Received"),
-                    "Paid": total("Payment Paid"), "Balance": closing, "Position": position(closing),
+                    "Purchase Returns": total("Purchase Return"), **money_totals(inside), "Balance": closing, "Position": position(closing),
                     "Notes": p["notes"], "_rows": [first, *inside], "_active": bool(inside)})
     return out
 
@@ -2976,6 +3038,8 @@ def activity(start: str, end: str) -> dict:
         "Unrecovered Charges on Returns (PKR)": profit["Unrecovered Charges on Returns"],
         "Operating Expenses (PKR)": profit["Operating Expenses"],
         "Net Operating Profit (PKR)": profit["Net Operating Profit"],
+        "Partner Profit Shares Paid (PKR)": profit["Partner Profit Shares Paid"],
+        "Net Profit, Our Share (PKR)": profit["Net Profit (Our Share)"],
     }
 
 
@@ -3099,7 +3163,7 @@ def summary_figures() -> list[tuple[str, float]]:
 # ---------- profit and loss ----------
 PL_COLUMNS = ["Sales", "Sales Returns", "Cost of Goods Sold", "Gross Profit", "Wastage Loss",
               "Unrecovered Charges on Returns", "Operating Expenses", "of which Bank Charges",
-              "Net Operating Profit"]
+              "Net Operating Profit", "Partner Profit Shares Paid", "Net Profit (Our Share)"]
 
 
 def profit_and_loss(start: str | None = None, end: str | None = None) -> list[dict]:
@@ -3131,12 +3195,16 @@ def profit_and_loss(start: str | None = None, end: str | None = None) -> list[di
             m["Operating Expenses"] += r["amount"]
             if is_bank_charge(r["category"]):  # shown separately; already part of Operating Expenses
                 m["of which Bank Charges"] += r["amount"]
+    for r in query("SELECT * FROM payments WHERE is_void=0 AND partner_type='payout' AND partner_profit>0"):
+        if m := month(r):
+            m["Partner Profit Shares Paid"] += r["partner_profit"]
     out = []
     for key in sorted(months):
         m = months[key]
         m["Gross Profit"] = m["Sales"] - m["Sales Returns"] - m["Cost of Goods Sold"]
         m["Net Operating Profit"] = (m["Gross Profit"] - m["Wastage Loss"] - m["Unrecovered Charges on Returns"]
                                      - m["Operating Expenses"])
+        m["Net Profit (Our Share)"] = m["Net Operating Profit"] - m["Partner Profit Shares Paid"]
         out.append({"Month": key} | {k: round(v, 6) + 0.0 for k, v in m.items()})
     return out
 
@@ -3287,7 +3355,9 @@ def receipt_html(payment_id: int) -> str:
     elif kind in ("sale_return", "purchase_return"):
         r = one("SELECT * FROM returns WHERE id=?", (ref,))
         against = [f"Return {r['return_no']}", lot_reference(lots.get(r["purchase_id"]))]
-    description = "; ".join(against) or "Payment on account"
+    description = "; ".join(against) or PARTNER_TYPES.get(p["partner_type"], "Payment on account")
+    if p["partner_type"] == "payout":
+        description += f" — {split_text(p)}"
     number = f"{'RC' if received else 'PV'}-{p['id']}"
     notes = [f"Method: {p['method']}", f"Cheque No.: {p['cheque_no']}" if p["cheque_no"] else "",
              f"Reference No.: {p['reference_no']}" if p["reference_no"] else "",
@@ -3493,7 +3563,12 @@ def _inventory_sheet(start: str, end: str) -> tuple:
 def _records(name: str, start: str, end: str) -> list[dict]:
     """The sheets that are plain lists of records, oldest first."""
     if name in ("Payments", "Bank_Transactions", "Expenses"):
-        return between(query(f"SELECT * FROM {name.lower()} ORDER BY created_at, id"), start, end)
+        rows = between(query(f"SELECT * FROM {name.lower()} ORDER BY created_at, id"), start, end)
+        if name == "Payments":
+            rows = [r | {"partner_type": PARTNER_TYPES.get(r["partner_type"], ""),
+                         "capital_return": r["amount"] - (r["partner_profit"] or 0.0)
+                         if r["partner_type"] == "payout" else None} for r in rows]
+        return rows
     if name == "History":
         return between(query("SELECT * FROM audit_log ORDER BY created_at, id"), start, end)
     rows = between(export_tables()[name], start, end)
@@ -3597,10 +3672,12 @@ def party_sheets(start: str, end: str) -> list[dict]:
         if not entries and abs(p["Opening"]) < 0.005:
             continue
         sells, buys = p["id"] in traded["sales"], p["id"] in traded["purchases"]
-        if not (sells or buys):  # only opening balances or payments so far
+        partner = query("SELECT 1 FROM payments WHERE is_void=0 AND partner_type IS NOT NULL AND party_id=? "
+                        "AND substr(created_at,1,10)<=? LIMIT 1", (p["id"], end))
+        if not (sells or buys or partner):  # only opening balances or payments so far
             sells = any(r["Entry"] in ("Payment Received", "Opening (To Receive)") for r in entries) or p["Opening"] > 0
             buys = any(r["Entry"] in ("Payment Paid", "Opening (To Pay)") for r in entries) or p["Opening"] < 0
-        role = "Both" if sells and buys else "Customer" if sells else "Supplier"
+        role = "Both" if sells and buys else "Customer" if sells else "Supplier" if buys else "Partner"
         rows = [[start, None, "Brought forward", "Opening balance", None, None, p["Opening"], None]]
         debit = credit = 0.0
         for r in entries:
@@ -3608,7 +3685,7 @@ def party_sheets(start: str, end: str) -> list[dict]:
             debit, credit = debit + up, credit + down
             rows.append([r["Date"], r["_ref"], r["Entry"], r["_text"], up or None, down or None, r["Balance"],
                          r["_account"]])
-        out.append({"name": p["Party"], "role": role, "opening": p["Opening"], "debit": debit, "credit": credit,
+        out.append({"name": p["Party"], "profit_paid": p["Profit Share Paid (no payable change)"], "role": role, "opening": p["Opening"], "debit": debit, "credit": credit,
                     "closing": p["Balance"], "rows": rows})
     return out
 
@@ -3716,6 +3793,7 @@ def write_ledger_sheets(book, start: str, end: str, label: str) -> None:
                     [("Party Name", p["name"]), ("Role", p["role"]), ("Export Date Range", period_text),
                      ("Opening Balance (PKR)", p["opening"]), ("Total Debits (PKR)", p["debit"]),
                      ("Total Credits (PKR)", p["credit"]), ("Closing Balance (PKR)", p["closing"]),
+                     *([("Profit Share Paid, no payable change (PKR)", p["profit_paid"])] if p["profit_paid"] else []),
                      ("Sign", "+ they owe you, - you owe them")],
                     ["Date", "Reference / ID", "Type", "Description / Polymer Summary", "Debit (PKR)",
                      "Credit (PKR)", "Running Balance (PKR)", "Account Used"], p["rows"],
@@ -3861,7 +3939,7 @@ def header_block(sheet: str, rows: list[dict], start: str, end: str, label: str,
             total = ("return value", add("amount"))
         elif sheet == "Profit_And_Loss":
             total = ("net operating profit",
-                     float(sum(r["Net Operating Profit"] for r in rows if r["Month"] != "TOTAL")))
+                     float(sum(r["Net Profit (Our Share)"] for r in rows if r["Month"] != "TOTAL")))
         else:  # Inventory
             total = ("net change in stock value", closing - opening)
     lines += [(f"Opening Balance: {name} (PKR)", float(opening)),
@@ -4230,11 +4308,16 @@ def _reformat(key: str) -> None:
 
 
 def comma_number_input(label: str, key: str, value: float | None = None,
-                       allow_negative: bool = False, help: str | None = None) -> float | None:
+                       allow_negative: bool = False, help: str | None = None, then=None) -> float | None:
     """Number box that shows thousands separators. Returns None while empty or invalid."""
     if key not in st.session_state:
         st.session_state[key] = "" if value is None else fmt(value, 4)
-    text = st.text_input(label, key=key, on_change=_reformat, args=(key,), help=help, placeholder="0")
+    def changed():
+        _reformat(key)
+        if then:
+            then()
+
+    text = st.text_input(label, key=key, on_change=changed, help=help, placeholder="0")
     if not text.strip():
         return None
     number = parse_number(text)
@@ -4704,22 +4787,56 @@ def payment_form(form: str, row: dict | None = None, party_id=None) -> None:
     with a:
         chosen = pick("Party", parties_options(), K(form, "party"), r.get("party_id") or party_id, optional=False)
     with b:
-        options = ["Received", "Paid"]
-        direction = st.radio("Money", options, index=index_of(options, r.get("direction")),
-                             horizontal=True, key=K(form, "direction"))
+        options = ["Received", "Paid", *PARTNER_TYPES.values()]
+        choice = st.radio("Money", options, index=index_of(options, PARTNER_TYPES.get(r.get("partner_type"),
+                                                                                    r.get("direction"))),
+                          key=K(form, "direction"))
+    partner_type = next((k for k, v in PARTNER_TYPES.items() if v == choice), None)
+    direction = choice if partner_type is None else "Received" if partner_type == "investment" else "Paid"
+    payout = partner_type == "payout"
+    total_key, capital_key, profit_key = K(form, "amount"), K(form, "capital"), K(form, "profit")
+
+    def fill_profit():  # Total - Capital, whenever either of them is changed
+        total = parse_number(st.session_state.get(total_key, ""))
+        capital = parse_number(st.session_state.get(capital_key, ""))
+        if total is not None and capital is not None and 0 <= capital <= total:
+            st.session_state[profit_key] = fmt(round(total - capital, 2), 4)
     a, b = st.columns(2)
     with a:
-        amount = comma_number_input("Amount (PKR)", K(form, "amount"), r.get("amount"))
+        amount = comma_number_input("Total Payout Amount (PKR)" if payout else "Amount (PKR)", total_key,
+                                    r.get("amount"), then=fill_profit)
     with b:
         method = st.selectbox("Method", METHODS, index=index_of(METHODS, r.get("method")), key=K(form, "method"))
+    capital = profit = None
+    unreadable = False
+    if payout:
+        st.markdown("**Split Breakdown**")
+        was_profit = r.get("partner_profit") if r.get("partner_type") == "payout" else None
+        a, b = st.columns(2)
+        with a:
+            capital = comma_number_input("Capital Return Portion (PKR)", capital_key,
+                                         None if was_profit is None else r["amount"] - was_profit, then=fill_profit)
+        with b:
+            profit = comma_number_input("Profit Share Portion (PKR)", profit_key, was_profit)
+        unreadable = profit is None and bool(st.session_state.get(profit_key, "").strip())
+        st.caption("The two portions must add up to the total. Profit share fills in as Total − Capital Return. "
+                   "Only the capital reduces what you owe; only the profit share reduces Net Profit.")
     saved = r.get("account_id") if r.get("method") == method else None
     account_id = account_pick("Account", form, method, saved)
     st.caption("Cash starts on the Cash account. Choose a bank or wallet if the money went straight there.")
     refs = ref_inputs(form, r)
-    notes = st.text_input("Notes", value=r.get("notes") or "", key=K(form, "notes"))
+    notes = st.text_input("Container / Reference Note (optional)" if partner_type else "Notes",
+                          value=r.get("notes") or "", key=K(form, "notes"))
+    if partner_type == "investment":
+        st.caption("Money in. Increases what you owe this partner. Not sales or income.")
+    elif partner_type == "shared_expense":
+        st.caption("Money out. Enter only the partner's share: it reduces what you owe them, not your profit.")
     if st.button("Save changes" if row else "Save payment", key=K(form, "save"), type="primary"):
-        act(form, lambda: save_payment(r.get("id"), when, chosen, direction, amount, method, account_id, notes, refs),
-            "Payment saved.")
+        if unreadable:
+            st.error("Profit Share Portion is not a valid amount.")
+            return
+        act(form, lambda: save_payment(r.get("id"), when, chosen, direction, amount, method, account_id, notes, refs,
+                                       partner_type, capital, profit), "Payment saved.")
 
 
 def transfer_form(form: str, group_id: str | None = None, cash: bool = False) -> None:
@@ -4878,7 +4995,7 @@ def editable_records(kind: str, party_id=None, account_id=None) -> dict[int, str
     sql = {
         "Purchase": f"SELECT id, created_at, polymer_type||' · '||COALESCE({code.format('purchases')},'Opening Stock')||' · '||COALESCE(supplier,'cash')||' · ' AS t, total_cost AS a FROM purchases WHERE {where}",
         "Sale": f"SELECT id, created_at, COALESCE(invoice_no,'')||' · '||polymer_type||' · '||COALESCE(customer,'cash')||' · ' AS t, total_sale AS a FROM sales WHERE {where}",
-        "Party Payment": f"SELECT id, created_at, party_name||' · '||direction||' · ' AS t, amount AS a FROM payments WHERE {where} AND reference_type IS NULL",
+        "Party Payment": f"SELECT id, created_at, party_name||' · '||CASE partner_type WHEN 'investment' THEN '{PARTNER_INVEST}' WHEN 'payout' THEN '{PARTNER_PAYOUT}' WHEN 'shared_expense' THEN '{PARTNER_SHARED}' ELSE direction END||' · ' AS t, amount AS a FROM payments WHERE {where} AND reference_type IS NULL",
         "Duty / Freight / Transport": f"SELECT id, created_at, charge_type||' · '||COALESCE({code.format('import_charges')},'Opening Stock')||' · ' AS t, amount_pkr AS a FROM import_charges WHERE {where}",
         "Expense": f"SELECT id, created_at, title||' · ' AS t, amount AS a FROM expenses WHERE {where}",
         "Transfer": f"SELECT id, created_at, COALESCE(party_name,'')||' · ' AS t, amount AS a FROM bank_transactions WHERE {where} AND reference_type='transfer'"
@@ -5126,7 +5243,8 @@ def page_inventory() -> None:
     st.markdown(f"**Year-to-date {active_year()}**")
     kpis([(k, done[k]) for k in ("Sales (PKR)", "Sales Returns (PKR)", "Purchases, goods (PKR)", "Duty (PKR)",
                                  "Freight (PKR)", "Transport (PKR)", "Gross Profit (PKR)", "Wastage Loss (PKR)",
-                                 "Operating Expenses (PKR)", "Net Operating Profit (PKR)")])
+                                 "Operating Expenses (PKR)", "Net Operating Profit (PKR)",
+                                 "Partner Profit Shares Paid (PKR)", "Net Profit, Our Share (PKR)")])
     stock = inventory_rows(last)
     st.subheader("Stock by polymer")
     render_fit_table(polymer_totals(stock), "by_polymer", empty="No polymers yet.")
@@ -5310,11 +5428,13 @@ def page_profit() -> None:
     end = b.date_input("To", value=high, key=f"pl_to_{year}", min_value=low, max_value=high) or high
     rows = profit_and_loss(start.isoformat(), end.isoformat())
     total = pl_totals(rows)
-    kpis([(k, total[k]) for k in ("Gross Profit", "Wastage Loss", "Operating Expenses", "Net Operating Profit")])
+    kpis([(k, total[k]) for k in ("Gross Profit", "Wastage Loss", "Operating Expenses", "Net Operating Profit",
+                                  "Partner Profit Shares Paid", "Net Profit (Our Share)")])
     st.caption("Net Operating Profit = Gross Profit − Wastage Loss − Operating Expenses − duty/freight not "
                "recovered on purchase returns. Gross Profit = Sales − Sales Returns − Cost of Goods Sold.")
-    render_fit_table(rows[::-1], "pl", loss_column="Net Operating Profit", empty="No entries in this period.",
-                     compact=["Month", "Gross Profit", "Wastage Loss", "Operating Expenses", "Net Operating Profit"])
+    render_fit_table(rows[::-1], "pl", loss_column="Net Profit (Our Share)", empty="No entries in this period.",
+                     compact=["Month", "Gross Profit", "Wastage Loss", "Operating Expenses", "Net Operating Profit",
+                              "Partner Profit Shares Paid", "Net Profit (Our Share)"])
     st.markdown("**Excel export**")
     report_export("pl_xlsx", "Profit_And_Loss",
                   dates=(start if start != low else None, end if end != high else None))
@@ -5352,6 +5472,7 @@ def page_documents() -> None:
     else:
         options = {r["id"]: f"{'RC' if r['direction'] == 'Received' else 'PV'}-{r['id']} · {r['created_at'][:10]} · "
                             f"{r['party_name']} · PKR {fmt(r['amount'])}"
+                            + (f" · {PARTNER_TYPES[r['partner_type']]}" if r["partner_type"] else "")
                    for r in in_year(query("SELECT * FROM payments WHERE is_void=0 ORDER BY created_at DESC, id DESC"))}
         build = receipt_html
     if not options:
@@ -5737,7 +5858,8 @@ def page_parties() -> None:
     p = next(x for x in summary if x["id"] == party_id)
     kpis([("Opening", p["Opening"]), ("Sales", p["Sales"]), ("Purchases", p["Purchases"]),
           ("Sales Returns", p["Sales Returns"]), ("Purchase Returns", p["Purchase Returns"]),
-          ("Received", p["Received"]), ("Paid", p["Paid"]), ("Balance", p["Balance"]), ("Position", p["Position"])])
+          ("Received", p["Received"]), ("Paid", p["Paid"]), ("Balance", p["Balance"]), ("Position", p["Position"])]
+         + ([(k, p[k])] if p[(k := "Profit Share Paid (no payable change)")] else []))
     render_fit_table(with_details(p["_rows"][::-1]), "ledger",
                      compact=["Date", "Entry", "Details", "Change", "Balance", "Position"])
     st.markdown("**Excel export of this ledger**")
@@ -6108,10 +6230,11 @@ def extra_theme_css(name: str) -> str:
 
 
 # Which figures are coloured. Everything else (stock value, sales, expenses, balances) stays neutral.
-PROFIT_FIGURES = {"Gross Profit", "Net Operating Profit", "Gross Profit (PKR)", "Net Operating Profit (PKR)",
+PROFIT_FIGURES = {"Net Profit (Our Share)", "Net Profit, Our Share (PKR)", "Gross Profit", "Net Operating Profit", "Gross Profit (PKR)", "Net Operating Profit (PKR)",
                   "Total Gross Profit (PKR)", "Margin %"}
 LOSS_FIGURES = {"Wastage Loss", "Wastage Loss (PKR)", "Total Loss (PKR)", "Loss (PKR)",
-                "Unrecovered Charges on Returns"}  # stored as positive amounts, but money lost
+                "Unrecovered Charges on Returns",
+                "Partner Profit Shares Paid", "Partner Profit Shares Paid (PKR)"}  # stored as positive amounts, but money lost
 MONEY_IN = {"Change", "In"}  # ledger movements: up is money in, or a balance moving up
 MONEY_OUT = {"Out"}
 

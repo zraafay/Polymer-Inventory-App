@@ -230,6 +230,16 @@ Graphite Amber, Midnight Blue as Nordic Ledger, and Paper / Sepia as Warm Newspr
   maintenance. Choose the account it was taken from; the description is optional. It lowers that account and
   net profit, and touches no party ledger. Profit & Loss shows it as "of which Bank Charges", already
   included in Operating Expenses.
+- **Container partnerships** are entered as a Party Payment. Pick the type under "Money":
+
+  | Type | Cash / bank | What you owe the partner | Net profit |
+  |---|---|---|---|
+  | Partnership Investment Received | in | goes up | no effect |
+  | Partnership Payout: capital return part | out (one entry for the total) | goes down | no effect |
+  | Partnership Payout: profit share part | (same entry) | no effect | goes down |
+  | Shared Expense (Partner Share) | out | goes down | no effect |
+
+  The two payout parts must add up to the total; either can be 0. For a shared expense, enter only the partner's share and record your own share as a normal expense. This money is never counted as payment for an invoice or purchase. After recording partnership entries, do not go back to an older `app.py`: it would treat them as ordinary payments.
 - Nothing is deleted. "Void" keeps the record with your reason.
 
 ### Profit & Loss
