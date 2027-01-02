@@ -237,9 +237,9 @@ Graphite Amber, Midnight Blue as Nordic Ledger, and Paper / Sepia as Warm Newspr
   | Partnership Investment Received | in | goes up | no effect |
   | Partnership Payout: capital return part | out (one entry for the total) | goes down | no effect |
   | Partnership Payout: profit share part | (same entry) | no effect | goes down |
-  | Shared Expense (Partner Share) | out | goes down | no effect |
+  | Shared Expense (Partner Share) | no movement | goes down | credited back (goes up) |
 
-  The two payout parts must add up to the total; either can be 0. For a shared expense, enter only the partner's share and record your own share as a normal expense. This money is never counted as payment for an invoice or purchase. After recording partnership entries, do not go back to an older `app.py`: it would treat them as ordinary payments.
+  The two payout parts must add up to the total; either can be 0. For a shared expense, record the **whole** expense under Expenses, then enter only the partner's share as Shared Expense. It needs no account and shows in Profit & Loss as `Partner Shared Expense Recoveries`. Shared expenses saved earlier with an account keep their cash outflow and are not credited back. This money is never counted as payment for an invoice or purchase. After recording partnership entries, do not go back to an older `app.py`: it would treat them as ordinary payments.
 - Nothing is deleted. "Void" keeps the record with your reason.
 
 ### Profit & Loss
